@@ -233,8 +233,12 @@ export type APUnappliedPayment = {
   /** The PO / SI numbers the payment names. */
   refs: string[]
   amount: number
-  /** 'over' = more than its invoice's balance; 'no_invoice' = no received invoice of that supplier has that number. */
-  reason: 'over' | 'no_invoice'
+  /**
+   * 'over' = more than its invoice's balance; 'no_invoice' = no received
+   * invoice of that supplier has that number; 'surplus' = names no PO and is
+   * more than all of the supplier's open invoices.
+   */
+  reason: 'over' | 'no_invoice' | 'surplus'
 }
 
 export type APAgingRow = {

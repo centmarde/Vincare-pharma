@@ -160,7 +160,12 @@ export const useARStatementDataStore = defineStore('arStatementData', () => {
     console.error(defaultMessage, err)
   }
 
+  // One token per build: a slower build for an earlier selection must not
+  // replace the rows of a newer one.
+  let latestBuild = 0
+
   async function fetchSOARegister(filters: SOARegisterFilters = {}) {
+    const build = ++latestBuild
     loading.value = true
     error.value = ''
     try {
@@ -469,23 +474,35 @@ export const useARStatementDataStore = defineStore('arStatementData', () => {
       rows.push(...orderRows)
 
       const filtered = rows.filter((r) => {
-        if (filters.area && r.area !== filters.area) return false
+        // Trimmed both sides: the area options are built from trimmed values.
+        if (filters.area && (r.area ?? '').trim() !== filters.area.trim()) return false
         if (filters.outstandingOnly && r.accounts_receivable <= 0.01) return false
         return true
       })
 
+      if (build !== latestBuild) return filtered
       register.value = filtered
       totals.value = sumSOATotals(filtered)
 
       return filtered
     } catch (err) {
+      if (build !== latestBuild) return []
       handleError(err, 'Failed to build the statement of accounts register')
       register.value = []
       totals.value = { ...EMPTY_TOTALS }
       return []
     } finally {
-      loading.value = false
+      if (build === latestBuild) loading.value = false
     }
+  }
+
+  /** Clear the statement and say why (e.g. the selected customer could not be looked up). */
+  function invalidate(message: string) {
+    latestBuild++
+    register.value = []
+    totals.value = { ...EMPTY_TOTALS }
+    loading.value = false
+    error.value = message
   }
 
   function resetStore() {
@@ -495,5 +512,5 @@ export const useARStatementDataStore = defineStore('arStatementData', () => {
     error.value = ''
   }
 
-  return { register, totals, loading, error, fetchSOARegister, resetStore }
+  return { register, totals, loading, error, fetchSOARegister, invalidate, resetStore }
 })

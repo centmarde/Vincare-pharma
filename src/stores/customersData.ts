@@ -343,11 +343,21 @@ export const useCustomersDataStore = defineStore('customersData', () => {
     // Compared with spacing and case evened out: imported names carry stray spaces.
     const key = (value: string | null | undefined) => (value ?? '').replace(/\s+/g, ' ').trim().toLowerCase()
     const wanted = key(name)
-    const core = wanted.replace(/[,()%_*\\]/g, '')
-    if (!core) return []
-    const { data, error: idsError } = await supabase.from('customers').select('id, name').ilike('name', `%${core}%`)
-    if (idsError) { handleError(idsError, 'Failed to look up the customer'); return null }
-    return (data ?? []).filter((c) => key(c.name) === wanted).map((c) => c.id as number)
+    if (!wanted) return []
+    // Candidates: every word in order with anything between them, so a record
+    // spelled with extra spaces still comes back; LIKE wildcards in a name are
+    // escaped, brackets and commas kept. The exact comparison below decides.
+    const escapeLike = (word: string) => word.replace(/[\\%_]/g, (ch) => `\\${ch}`)
+    const pattern = `%${wanted.split(' ').map(escapeLike).join('%')}%`
+    let data: { id: number; name: string | null }[]
+    try {
+      data = await fetchAllRows<{ id: number; name: string | null }>(() =>
+        supabase.from('customers').select('id, name').ilike('name', pattern).order('id', { ascending: true }))
+    } catch (idsError) {
+      handleError(idsError, 'Failed to look up the customer')
+      return null
+    }
+    return data.filter((c) => key(c.name) === wanted).map((c) => c.id)
   }
 
   /** Every area on the customer book, for filters. Paged: the book is past 5,000 rows. */

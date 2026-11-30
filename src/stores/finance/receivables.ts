@@ -395,15 +395,18 @@ export async function fetchStatementOfAccount(customerIds: number | number[], so
     const orderIds = orderRows.map((o) => o.id)
     const orderRefById = new Map(orderRows.map((o) => [o.id, o._ref as string | null]))
 
-    const { data: payments, error: paymentsError } = orderIds.length
-      ? await supabase.from('collections')
+    // Paged (and batched by order id): a response past the 1,000-row cap is cut
+    // off without an error, and the missing payments would turn into a
+    // "Paid before cutover" line for an opening receivable.
+    const payments = orderIds.length
+      ? await fetchAllRowsForIds<any>(orderIds, (batch) => supabase.from('collections')
           // '*': the cheque columns (20261023) come along when present.
           .select('*')
-          .in('transaction_id', orderIds)
+          .in('transaction_id', batch)
           .is('voided_at', null)   // statement of account — voided payments don't count
           .order('created_at', { ascending: true })
-      : { data: [] as any[], error: null }
-    if (paymentsError) throw paymentsError
+          .order('id', { ascending: true }))
+      : []
 
     // An opening receivable's "paid before cutover" lives only in its cached
     // amount_paid — there is no payment row for it — so the statement showed

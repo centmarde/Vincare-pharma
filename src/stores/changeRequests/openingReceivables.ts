@@ -26,6 +26,7 @@ import { useOpeningReceivablesStore, openingRemarks, isPreCutoverCredit, preCuto
 import type { OpeningReceivableRow } from '@/stores/openingReceivablesData'
 import { useGLDataStore, openingBalanceEquityCode } from '@/stores/glData'
 import type { ApplyResult, ChangeRequestType, Diff } from './types'
+import { prevStatusKey } from './types'
 import { stripReservedKeys, toVal, firstStaleField, staleError, reissueReason, txnLabel, normVal } from './helpers'
 import { restorePrevStatus } from './collections'
 
@@ -50,6 +51,15 @@ const agingKeys = ['invoice_date', 'term_days']
 
 const dayMs = 86400000
 const addDays = (iso: string, days: number) => new Date(new Date(iso).getTime() + days * dayMs).toISOString().slice(0, 10)
+
+/** Invoice date + term, or null for no term; 'invalid' when the result is not a real date (a huge term). */
+function dueDateFor(invoiceDate: string, termDays: number | null): string | null | 'invalid' {
+  if (termDays === null) return null
+  const ms = new Date(invoiceDate).getTime() + termDays * dayMs
+  if (!Number.isFinite(ms) || Math.abs(ms) > 8.64e15) return 'invalid'
+  const due = addDays(invoiceDate, termDays)
+  return /^\d{4}-\d{2}-\d{2}$/.test(due) ? due : 'invalid'
+}
 
 const numOrNull = (v: unknown): number | null => (v === null || v === undefined || v === '' ? null : Number(v))
 
@@ -96,6 +106,7 @@ export async function applyOpeningReceivableChange(request: ChangeRequestType, u
     if (termDays !== null && !(Number.isInteger(termDays) && termDays >= 0)) {
       return { success: false, error: 'The credit term must be a whole number of days (or left blank).' }
     }
+    if (dueDateFor(invoiceDate, termDays) === 'invalid') return { success: false, error: 'That credit term gives no real due date.' }
   }
 
   // ── Remarks and aging: in place ──
@@ -108,7 +119,7 @@ export async function applyOpeningReceivableChange(request: ChangeRequestType, u
     // The document's own date is the invoice date (it ages from there).
     txUpdate.created_at = invoiceDate
     txUpdate.paid_at = invoiceDate
-    const dueDate = termDays === null ? null : addDays(invoiceDate, termDays)
+    const dueDate = dueDateFor(invoiceDate, termDays)
     const detailUpdate: Record<string, unknown> = { due_date: dueDate }
     if (!isInhouse) detailUpdate.terms_days = termDays
     const { error: dErr } = await supabase
@@ -170,7 +181,7 @@ async function correctAmountsInPlace(
   const [entry, creditsRes, detailRes] = await Promise.all([
     store.openingEntryState(cur.id),
     supabase.from('collections')
-      .select('id, amount, reference_no, created_at, remarks, voided_at')
+      .select('id, amount, reference_no, created_at, remarks, voided_at, void_reason')
       .eq('transaction_id', cur.id)
       .order('id', { ascending: true }),
     supabase.from(isInhouse ? 'inhouse_details' : 'ethical_details')
@@ -182,11 +193,24 @@ async function correctAmountsInPlace(
   if (!entry.cutoverDate) return { success: false, error: 'Its ledger entry could not be found, so it cannot be corrected. Check the General Journal.' }
   const cutover = entry.cutoverDate
 
-  const allCredits = ((creditsRes.data ?? []) as any[]).filter((c) => isPreCutoverCredit(c.remarks))
+  const collectionRows = (creditsRes.data ?? []) as any[]
+  // Read in the same round as amount_paid: a payment that slipped in after the
+  // first check would otherwise be counted as paid before cutover.
+  const collectedNow = collectionRows
+    .filter((c) => !c.voided_at && !isPreCutoverCredit(c.remarks))
+    .reduce((sum, c) => sum + Number(c.amount ?? 0), 0)
+  if (collectedNow > 0.005) {
+    return { success: false, error: 'Payments were collected against this receivable — its amount cannot be changed. Void those payments first.' }
+  }
+  const allCredits = collectionRows.filter((c) => isPreCutoverCredit(c.remarks))
   const liveCredits = allCredits.filter((c) => !c.voided_at)
-  // When a correction stopped between voiding the old memo and recording the
-  // new one, the old memo's number, date and reason are read from it.
-  const lastCredit = liveCredits[0] ?? allCredits[allCredits.length - 1] ?? null
+  // The memo as it stood before this request: the live one, or — when an
+  // earlier attempt voided it and stopped before recording the new one — the
+  // one THIS request voided (its void reason names the request).
+  const voidedByThis = new RegExp(`^Corrected via change request #${request.id}(:|$)`)
+  const priorCredits = liveCredits.length ? liveCredits : allCredits.filter((c) => c.voided_at && voidedByThis.test(String(c.void_reason ?? '')))
+  const priorCreditAmount = money(priorCredits.reduce((sum, c) => sum + Number(c.amount ?? 0), 0))
+  const lastCredit = priorCredits[0] ?? null
   const liveCredit = {
     credit_memo_amount: money(liveCredits.reduce((sum, c) => sum + Number(c.amount ?? 0), 0)),
     credit_memo_no: liveCredits[0]?.reference_no ?? '',
@@ -196,7 +220,7 @@ async function correctAmountsInPlace(
     ? String(lastCredit.remarks ?? '').slice(preCutoverCreditPrefix.length).replace(/^ — /, '')
     : cur.creditMemoReason
   const cache = money((detailRes.data as { amount_paid?: number } | null)?.amount_paid)
-  const since = cur.collectedSince
+  const since = 0
 
   // ── Stale check ──
   const creditKeys = ['credit_memo_amount', 'credit_memo_no', 'credit_memo_date'] as const
@@ -204,13 +228,16 @@ async function correctAmountsInPlace(
   for (const k of creditKeys) {
     if (!(k in changes)) continue
     const live = normVal(liveCredit[k])
-    const okNow = live === normVal(fromOf(k)) || live === normVal(toOf(k))
+    // An empty target date is recorded as the cutover date.
+    const target = k === 'credit_memo_date' && !normVal(toOf(k)) ? cutover : normVal(toOf(k))
+    const okNow = live === normVal(fromOf(k)) || live === target
     // Between voiding the old memo and recording the new one there is none.
     if (!okNow && !(liveCredits.length === 0 && creditChanging)) return staleError(k)
   }
   // Paid before cutover, read two ways: against the credit memo as it stands,
   // and against the memo as it was (while the cached amount still holds it).
   const paidCandidates = [money(cache - since - liveCredit.credit_memo_amount)]
+  if (!near(priorCreditAmount, liveCredit.credit_memo_amount)) paidCandidates.push(money(cache - since - priorCreditAmount))
   if ('credit_memo_amount' in changes) paidCandidates.push(money(cache - since - Number(fromOf('credit_memo_amount') ?? 0)))
   const others = Object.keys(changes).filter((k) => !(creditKeys as readonly string[]).includes(k) && k !== 'paid_before_cutover')
   const otherStale = firstStaleField(Object.fromEntries(others.map((k) => [k, changes[k]])), current, true)
@@ -235,7 +262,7 @@ async function correctAmountsInPlace(
   // ── The corrected figures ──
   const next = (key: keyof typeof openingReceivableFields) => (key in changes ? toOf(key) : current[key])
   const originalAmount = money(next('original_amount'))
-  const creditAmount = money('credit_memo_amount' in changes ? toOf('credit_memo_amount') : (liveCredits.length ? liveCredit.credit_memo_amount : cur.creditBeforeCutover))
+  const creditAmount = money('credit_memo_amount' in changes ? toOf('credit_memo_amount') : priorCreditAmount)
   const creditNo = String(('credit_memo_no' in changes ? toOf('credit_memo_no') : (liveCredit.credit_memo_no || lastCredit?.reference_no)) ?? '')
   const creditDateRaw = 'credit_memo_date' in changes
     ? toOf('credit_memo_date')
@@ -260,6 +287,8 @@ async function correctAmountsInPlace(
   if (originalAmount - paidBeforeCutover - creditAmount <= 0.005) {
     return { success: false, error: 'With these amounts nothing is outstanding — void the receivable instead.' }
   }
+  const dueDate = dueDateFor(invoiceDate, termDays)
+  if (dueDate === 'invalid') return { success: false, error: 'That credit term gives no real due date.' }
 
   const gl = useGLDataStore()
   const label = txnLabel(request.from_transaction_no, request.transaction_id)
@@ -290,9 +319,31 @@ async function correctAmountsInPlace(
   // 2. The pre-cutover credit memo.
   const creditMatches = near(liveCredit.credit_memo_amount, creditAmount)
     && (creditAmount === 0 || (normVal(liveCredit.credit_memo_no) === normVal(creditNo) && normVal(liveCredit.credit_memo_date) === normVal(creditDate)))
+  if (creditMatches && liveCredits.length) {
+    // A memo whose posting and clean-up both failed is left without its entry:
+    // book it now rather than count a credit the ledger never took.
+    const { data: creditEntries, error: creditEntryError } = await supabase
+      .from('journal_entries').select('reference_id')
+      .eq('reference_type', 'collection').in('reference_id', liveCredits.map((c) => c.id))
+      .eq('status', 'posted').is('reverses_entry', null)
+    if (creditEntryError) return { success: false, error: 'Could not check the credit memo\'s ledger entry. Approve the request again to finish.' }
+    const booked = new Set(((creditEntries ?? []) as { reference_id: number }[]).map((e) => Number(e.reference_id)))
+    for (const c of liveCredits.filter((x) => !booked.has(Number(x.id)))) {
+      const posted = await gl.postJournalEntry(
+        cutover, 'collection', c.id,
+        `Credit memo ${c.reference_no || '(unnumbered)'} before cutover — on opening receivable ${label}`,
+        [
+          { account_code: openingBalanceEquityCode, debit: Number(c.amount ?? 0), credit: 0 },
+          { account_code: '1030', debit: 0, credit: Number(c.amount ?? 0) },
+        ],
+        userId,
+      )
+      if (!posted.success) return { success: false, error: `Credit #${c.id} has no ledger entry and one could not be posted (${posted.error ?? 'unknown error'}). Approve the request again to finish.` }
+    }
+  }
   if (!creditMatches) {
     if (liveCredits.length) {
-      const voided = await store.voidPreCutoverCredits(liveCredits.map((c) => c.id), reissueReason(request), userId)
+      const voided = await store.voidPreCutoverCredits(liveCredits.map((c) => c.id), reissueReason(request), userId, cutover)
       if (!voided.success) return { success: false, error: `${voided.error} The ledger entry is already corrected — approve the request again to finish.` }
     }
     if (creditAmount > 0) {
@@ -304,7 +355,6 @@ async function correctAmountsInPlace(
   }
 
   // 3. The document: details first, then the header.
-  const dueDate = termDays === null ? null : addDays(invoiceDate, termDays)
   const detailUpdate: Record<string, unknown> = { amount_paid: money(paidBeforeCutover + creditAmount + since), due_date: dueDate }
   if (!isInhouse) detailUpdate.terms_days = termDays
   const { error: dErr } = await supabase
@@ -320,8 +370,15 @@ async function correctAmountsInPlace(
   }).eq('id', cur.id)
   if (tErr) return { success: false, error: `The ledger is corrected, but the receivable itself could not be updated (${tErr.message}). Approve the request again to finish.` }
 
-  // 4. Lift the gate and leave a trail.
-  await restorePrevStatus(request)
+  // 4. Lift the gate (checked: a receivable left on hold must not read as
+  // done — approving again skips the finished steps and lifts it) and leave a trail.
+  const prevStatus = (request.proposed_changes?.[prevStatusKey] as { from?: unknown } | undefined)?.from
+  if (typeof prevStatus === 'string') {
+    const { error: sErr } = await supabase.from('transactions')
+      .update({ status: prevStatus, updated_at: new Date().toISOString() })
+      .eq('id', cur.id).eq('status', 'change_request')
+    if (sErr) return { success: false, error: `The receivable is corrected, but it could not be taken off hold (${sErr.message}). Approve the request again to finish.` }
+  }
   await supabase.from('logs').insert({
     created_by: userId,
     action: 'opening_receivable_correct',

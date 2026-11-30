@@ -75,13 +75,15 @@ export function allocateSupplierPayments(invoices: readonly AllocInvoice[], paym
     }
   })
   const cents = (n: number) => Math.round(n * 100) / 100
-  const pool = new Map<number, number>()
-  const unapplied: { supplier_id: number; payment_no: string | null; refs: string[]; amount: number; reason: 'over' | 'no_invoice' }[] = []
+  // Unreferenced payments per supplier, kept one by one (oldest first) so a
+  // leftover can be reported against the payment it came from.
+  const pool = new Map<number, { payment_no: string | null; left: number }[]>()
+  const unapplied: { supplier_id: number; payment_no: string | null; refs: string[]; amount: number; reason: 'over' | 'no_invoice' | 'surplus' }[] = []
 
   for (const p of payments) {
     const refs = purchaseDocKeys(p.remarks)
     if (!refs.length) {
-      pool.set(p.supplier_id, (pool.get(p.supplier_id) ?? 0) + p.amount)
+      pool.set(p.supplier_id, [...(pool.get(p.supplier_id) ?? []), { payment_no: p.payment_no, left: p.amount }])
       continue
     }
     const targets = [...new Set(refs.flatMap((key) => byKey.get(`${p.supplier_id}|${key}`) ?? []))].sort((a, b) => a - b)
@@ -101,12 +103,20 @@ export function allocateSupplierPayments(invoices: readonly AllocInvoice[], paym
 
   // Unreferenced payments: the supplier's oldest unpaid invoices first.
   invoices.forEach((inv, i) => {
-    const available = pool.get(inv.supplier_id) ?? 0
-    if (available <= 0) return
-    const take = Math.min(available, remaining[i])
-    remaining[i] = cents(remaining[i] - take)
-    pool.set(inv.supplier_id, cents(available - take))
+    for (const p of pool.get(inv.supplier_id) ?? []) {
+      if (remaining[i] <= 0.005) break
+      if (p.left <= 0.005) continue
+      const take = Math.min(p.left, remaining[i])
+      remaining[i] = cents(remaining[i] - take)
+      p.left = cents(p.left - take)
+    }
   })
+  // What no open invoice could take is still money paid: report it.
+  for (const [supplierId, list] of pool) {
+    for (const p of list) {
+      if (p.left > 0.005) unapplied.push({ supplier_id: supplierId, payment_no: p.payment_no, refs: [], amount: p.left, reason: 'surplus' })
+    }
+  }
 
   return { paid: invoices.map((inv, i) => cents(inv.total_amount - remaining[i])), unapplied }
 }

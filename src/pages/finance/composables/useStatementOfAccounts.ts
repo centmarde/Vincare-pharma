@@ -1,5 +1,6 @@
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { storeToRefs } from 'pinia'
+import { useToast } from 'vue-toastification'
 import { useARStatementDataStore, sumSOATotals } from '@/stores/arStatementData'
 import { matchesSearch, parseSearch, searchText } from '@/utils/search'
 import type { SOARegisterRow } from '@/stores/arStatementData'
@@ -211,11 +212,24 @@ export function useStatementOfAccounts() {
     unagedRows.value.reduce((sum, r) => sum + r.accounts_receivable, 0),
   )
 
+  // One token per refresh: a customer lookup that finishes after a newer
+  // selection (or Clear) is dropped. The store drops a superseded build too.
+  let latestRefresh = 0
+  const toast = useToast()
+
   async function refresh() {
+    const request = ++latestRefresh
     let customerIds: number[] | null = null
-    if (filterCustomerName.value) {
-      customerIds = await customersStore.customerIdsNamed(filterCustomerName.value)
-      if (customerIds === null) return
+    const name = filterCustomerName.value
+    if (name) {
+      customerIds = await customersStore.customerIdsNamed(name)
+      if (request !== latestRefresh) return
+      if (customerIds === null) {
+        // Never leave the previous customer's statement up under the new name.
+        store.invalidate(`Could not look up ${name}.`)
+        toast.error(`Could not look up ${name}. Try selecting it again.`)
+        return
+      }
     }
     await store.fetchSOARegister({
       customerIds,

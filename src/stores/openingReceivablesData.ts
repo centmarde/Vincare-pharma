@@ -525,6 +525,8 @@ export const useOpeningReceivablesStore = defineStore('openingReceivables', () =
    */
   async function voidPreCutoverCredits(
     creditIds: number[], reason: string, userId: string,
+    /** A correction dates the reversal at cutover, beside the re-posted memo. */
+    entryDate?: string,
   ): Promise<{ success: true; changed: boolean } | { success: false; changed: boolean; error: string }> {
     let changed = false
     const stoppedPartWay = "This receivable's credit memo was already voided — please check the receivable before trying again."
@@ -544,7 +546,7 @@ export const useOpeningReceivablesStore = defineStore('openingReceivables', () =
           : "Could not check the credit memo's ledger entry. Nothing was changed." }
       }
       if (creditEntry) {
-        const reversed = await glStore.reverseJournalEntry(creditEntry.id, userId)
+        const reversed = await glStore.reverseJournalEntry(creditEntry.id, userId, undefined, undefined, entryDate)
         if (!reversed.success) {
           return { success: false, changed, error: changed
             ? `${reversed.error || "Could not reverse a credit memo's ledger entry."} ${stoppedPartWay}`
@@ -703,15 +705,21 @@ export const useOpeningReceivablesStore = defineStore('openingReceivables', () =
    */
   async function fetchCorrectedAs(type: 'ethical_order' | 'inhouse_order'): Promise<Map<number, string>> {
     const map = new Map<number, string>()
-    const { data, error: lookupError } = await supabase
-      .from('change_requests')
-      .select('transaction_id, from_transaction_no, to_transaction_no, transactions!inner(transaction_type)')
-      .eq('status', 'approved')
-      .eq('request_type', 'edit')
-      .not('to_transaction_no', 'is', null)
-      .eq('transactions.transaction_type', type)
-    if (lookupError) return map
-    for (const r of (data ?? []) as any[]) {
+    let data: any[]
+    try {
+      // Paged: the list of approved edits only grows.
+      data = await fetchAllRows<any>(() => supabase
+        .from('change_requests')
+        .select('id, transaction_id, from_transaction_no, to_transaction_no, transactions!inner(transaction_type)')
+        .eq('status', 'approved')
+        .eq('request_type', 'edit')
+        .not('to_transaction_no', 'is', null)
+        .eq('transactions.transaction_type', type)
+        .order('id', { ascending: true }))
+    } catch {
+      return map
+    }
+    for (const r of data) {
       if (r.to_transaction_no && r.to_transaction_no !== r.from_transaction_no) map.set(Number(r.transaction_id), r.to_transaction_no)
     }
     return map

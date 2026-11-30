@@ -26,9 +26,9 @@ const {
 
 const unappliedTotal = computed(() => apUnapplied.value.reduce((sum, u) => sum + u.amount, 0))
 function unappliedReason(u: APUnappliedPayment) {
-  return u.reason === 'over'
-    ? "more than that invoice's balance (paid twice?)"
-    : 'no received invoice of this supplier has that number'
+  if (u.reason === 'over') return "more than that invoice's balance (paid twice?)"
+  if (u.reason === 'surplus') return "names no PO and is more than all of this supplier's open invoices"
+  return 'no received invoice of this supplier has that number'
 }
 
 const toast = useToast()
@@ -282,7 +282,7 @@ onMounted(async () => { await init(); await loadPending() })
             <ul class="text-caption ps-4">
               <li v-for="(u, i) in apUnapplied" :key="i">
                 {{ u.payment_no ?? 'Payment' }} · {{ u.supplier_name ?? `Supplier #${u.supplier_id}` }} ·
-                {{ u.refs.join(', ') }} · {{ formatCurrency(u.amount) }} —
+                <template v-if="u.refs.length">{{ u.refs.join(', ') }} · </template>{{ formatCurrency(u.amount) }} —
                 {{ unappliedReason(u) }}
               </li>
             </ul>

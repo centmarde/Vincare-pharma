@@ -184,10 +184,24 @@ async function voucherForChequeEdit(documentId: number, what: string): Promise<V
 /** Writes the new cheque number onto the voucher. Returns the error message, or null. */
 async function writeVoucherCheque(voucher: VoucherCheque, changes: ProposedChange): Promise<string | null> {
   const checkNo = String(toVal(changes, 'check_no') ?? '').trim() || null
-  const { error } = await supabase
-    .from('finance_details')
-    .upsert({ transaction_id: voucher.voucherId, check_no: checkNo }, { onConflict: 'transaction_id' })
-  return error ? `The cheque number on ${voucher.dvNo ?? 'the voucher'} could not be updated (${error.message}).` : null
+  const where = voucher.dvNo ?? 'the voucher'
+  // Only over the number that was checked: two approvals on the same voucher
+  // (one cheque, several lines) must not both pass and the second overwrite
+  // the first.
+  const base = supabase.from('finance_details').update({ check_no: checkNo }).eq('transaction_id', voucher.voucherId)
+  const guarded = voucher.checkNo == null ? base.is('check_no', null) : base.eq('check_no', voucher.checkNo)
+  const { data: updated, error } = await guarded.select('id')
+  if (error) return `The cheque number on ${where} could not be updated (${error.message}).`
+  if (updated?.length) return null
+  // Nothing matched: either the voucher has no details row yet (insert one)
+  // or its number changed since it was checked (stale).
+  const { data: existing, error: readError } = await supabase
+    .from('finance_details').select('id').eq('transaction_id', voucher.voucherId).maybeSingle()
+  if (readError) return `The cheque number on ${where} could not be updated (${readError.message}).`
+  if (existing) return `The cheque number on ${where} changed since this request was checked — please re-file it.`
+  const { error: insertError } = await supabase
+    .from('finance_details').insert({ transaction_id: voucher.voucherId, check_no: checkNo })
+  return insertError ? `The cheque number on ${where} could not be updated (${insertError.message}).` : null
 }
 
 /**
@@ -532,6 +546,13 @@ export async function applySupplierPaymentChange(
     cashAccountId: cur.cash_account_id ?? null,
     remarks: reissueRemarks(request, toVal(changes, 'remarks') ?? cur.remarks),
   }
+  // The cheque first, before the payment is voided: a failure here stops with
+  // nothing irreversible done, and a recorded voucher cannot be edited by hand
+  // afterwards. A retry accepts the number already written (see the check above).
+  if (voucher) {
+    const failed = await writeVoucherCheque(voucher, changes)
+    if (failed) return { success: false, error: `${failed} Nothing else was changed.` }
+  }
   const v = await voidSupplierPayment(request.transaction_id, userId, reissueReason(request))
   if (!v.success) return v
   const res = await financeStore.reissueSupplierPayment(merged)
@@ -541,13 +562,6 @@ export async function applySupplierPaymentChange(
       error:
         'Old payment voided, but reissuing the corrected payment failed — please re-record it manually.',
     }
-  // After the reissue, never before: a failure here must not leave the request
-  // pending on a payment that is already voided. The voucher was found by the
-  // old payment, which it still lists.
-  if (voucher) {
-    const failed = await writeVoucherCheque(voucher, changes)
-    if (failed) useToast().warning(`${res.paymentNo ?? 'The corrected payment'} was recorded, but ${failed.charAt(0).toLowerCase()}${failed.slice(1)} Change it on the voucher by hand.`, { timeout: 20000 })
-  }
   // Book the replacement now rather than at the next statement view, so the
   // ledger never sits with the old payment reversed and nothing in its place.
   try {

@@ -102,6 +102,8 @@ export function useOrderDetail(order: () => InhouseOrderType | null, onChanged: 
   const offerNote = ref('')
   // fulfillment panel: qty to deliver now, per line + the consignee's printed name
   const deliverQtys = ref<Record<number, number>>({})
+  /** What the form last filled in per line, to tell an untouched field from an edited one. */
+  const prefilledQtys: Record<number, number> = {}
   const receivedBy = ref('')
   // set after a successful delivery so the parent can pop the printable DR
   const issuedReceipt = ref<DeliveryReceiptType | null>(null)
@@ -242,6 +244,7 @@ export function useOrderDetail(order: () => InhouseOrderType | null, onChanged: 
       lineExpiryDates.value[it.id] = it.product?.expiry_date ?? null
       lineQtyEdits.value[it.id] = it.qty
       deliverQtys.value[it.id] = it.qty - (it.delivered_qty ?? 0)
+      prefilledQtys[it.id] = deliverQtys.value[it.id]
     }
     // Default the next payment to the outstanding balance — staff can lower
     // it for a partial tranche.
@@ -295,15 +298,21 @@ export function useOrderDetail(order: () => InhouseOrderType | null, onChanged: 
   // While awaiting stock, "Deliver now" starts at what is actually on hand for
   // each short line (never more than what is left), so delivering what is
   // available is one click. Lines with enough stock keep their full remainder.
+  // A field the user has typed in is left alone: the stock read can land after
+  // they started editing.
   function prefillDeliverable() {
     const left = new Map(shortfall.value.map((s) => [s.product_id, s.on_hand]))
     for (const it of items.value) {
       const remainingQty = it.qty - (it.delivered_qty ?? 0)
       const productId = it.product_id
-      if (productId == null || !left.has(productId)) { deliverQtys.value[it.id] = remainingQty; continue }
-      const take = Math.max(0, Math.min(remainingQty, left.get(productId) ?? 0))
+      const take = productId == null || !left.has(productId)
+        ? remainingQty
+        : Math.max(0, Math.min(remainingQty, left.get(productId) ?? 0))
+      if (productId != null && left.has(productId)) left.set(productId, (left.get(productId) ?? 0) - take)
+      const untouched = deliverQtys.value[it.id] === undefined || deliverQtys.value[it.id] === prefilledQtys[it.id]
+      if (!untouched) continue
       deliverQtys.value[it.id] = take
-      left.set(productId, (left.get(productId) ?? 0) - take)
+      prefilledQtys[it.id] = take
     }
   }
   async function loadPayments(id: number) { payments.value = await store.fetchPayments(id) }

@@ -624,6 +624,13 @@ export const useInhouseDataStore = defineStore('inhouseData', () => {
     const lines = ((order.transaction_items ?? []) as unknown as { product_id: number; qty_stock_out: number | null; actual_count_stock_out: number | null }[])
       .map(li => ({ product_id: li.product_id, qty: Math.max(0, (li.qty_stock_out ?? 0) - (li.actual_count_stock_out ?? 0)) }))
       .filter((li) => li.qty > 0)
+      // Per product, not per line: two lines of the same product share its stock.
+      .reduce((byProduct, li) => {
+        const prev = byProduct.find((x) => x.product_id === li.product_id)
+        if (prev) prev.qty += li.qty
+        else byProduct.push({ ...li })
+        return byProduct
+      }, [] as { product_id: number; qty: number }[])
     const shortfall = await shortfallForLines(lines, { allowShortDated: await shortDatedStore.hasApproval(orderId) })
     return shortfall
   }
@@ -933,7 +940,12 @@ export const useInhouseDataStore = defineStore('inhouseData', () => {
       .some(i => (i.actual_count_stock_out ?? 0) < (i.qty_stock_out ?? 0))
 
     if (!stillShort) {
-      await supabase.from('transactions').update({ status: 'delivered', updated_at: new Date().toISOString() }).eq('id', orderId)
+      // An order delivered while it was short never passed the re-check that
+      // mints its company PO, so it gets one now. An existing PO is kept.
+      const poNo = order.po_no ? undefined : await generateDocNumber('PO', getLatestReferenceNo)
+      await supabase.from('transactions')
+        .update({ status: 'delivered', updated_at: new Date().toISOString(), ...(poNo ? { po_no: poNo } : {}) })
+        .eq('id', orderId)
     }
 
     const { error: logError } = await supabase.from('logs').insert({
