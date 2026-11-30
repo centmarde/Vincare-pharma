@@ -464,9 +464,17 @@ export const useInhouseDataStore = defineStore('inhouseData', () => {
    * EXPIRED stock never counts, approval or not.
    */
   async function shortfallForLines(
-    lines: { product_id: number; qty: number }[],
+    rawLines: { product_id: number; qty: number }[],
     options: { allowShortDated?: boolean } = {},
   ): Promise<Shortfall[]> {
+    // Per product, not per line: two lines of the same product share its
+    // stock (6 + 6 against 10 is short by 2, though each line alone fits).
+    const lines: { product_id: number; qty: number }[] = []
+    for (const line of rawLines) {
+      const prev = lines.find((x) => x.product_id === line.product_id)
+      if (prev) prev.qty += line.qty
+      else lines.push({ ...line })
+    }
     const shortfall: Shortfall[] = []
     for (const line of lines) {
       const { data: product } = await supabase
@@ -624,13 +632,6 @@ export const useInhouseDataStore = defineStore('inhouseData', () => {
     const lines = ((order.transaction_items ?? []) as unknown as { product_id: number; qty_stock_out: number | null; actual_count_stock_out: number | null }[])
       .map(li => ({ product_id: li.product_id, qty: Math.max(0, (li.qty_stock_out ?? 0) - (li.actual_count_stock_out ?? 0)) }))
       .filter((li) => li.qty > 0)
-      // Per product, not per line: two lines of the same product share its stock.
-      .reduce((byProduct, li) => {
-        const prev = byProduct.find((x) => x.product_id === li.product_id)
-        if (prev) prev.qty += li.qty
-        else byProduct.push({ ...li })
-        return byProduct
-      }, [] as { product_id: number; qty: number }[])
     const shortfall = await shortfallForLines(lines, { allowShortDated: await shortDatedStore.hasApproval(orderId) })
     return shortfall
   }
@@ -941,11 +942,23 @@ export const useInhouseDataStore = defineStore('inhouseData', () => {
 
     if (!stillShort) {
       // An order delivered while it was short never passed the re-check that
-      // mints its company PO, so it gets one now. An existing PO is kept.
-      const poNo = order.po_no ? undefined : await generateDocNumber('PO', getLatestReferenceNo)
+      // mints its company PO, so it gets one now — written only where the PO
+      // is still empty, so one a re-check minted meanwhile is never replaced.
+      // Minted after the DR is saved: a failed DR leaves no orphan PO number.
+      if (!order.po_no) {
+        const minted = await generateDocNumber('PO', getLatestReferenceNo)
+        await supabase.from('transactions').update({ po_no: minted }).eq('id', orderId).is('po_no', null)
+      }
       await supabase.from('transactions')
-        .update({ status: 'delivered', updated_at: new Date().toISOString(), ...(poNo ? { po_no: poNo } : {}) })
+        .update({ status: 'delivered', updated_at: new Date().toISOString() })
         .eq('id', orderId)
+      // The receipt carries the order's final PO, whichever operation set it.
+      if (!order.po_no && drResponse.drId) {
+        const { data: stored } = await supabase.from('transactions').select('po_no').eq('id', orderId).maybeSingle()
+        if (stored?.po_no) {
+          await supabase.from('delivery_receipts').update({ po_no: stored.po_no }).eq('id', drResponse.drId).is('po_no', null)
+        }
+      }
     }
 
     const { error: logError } = await supabase.from('logs').insert({

@@ -219,6 +219,9 @@ export function useStatementOfAccounts() {
 
   async function refresh() {
     const request = ++latestRefresh
+    // Before the customer lookup, not after: a build for the previous
+    // selection that finishes during the lookup must not publish.
+    store.cancelPending()
     let customerIds: number[] | null = null
     const name = filterCustomerName.value
     if (name) {

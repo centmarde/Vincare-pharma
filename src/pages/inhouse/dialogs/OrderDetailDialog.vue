@@ -27,7 +27,7 @@ const emit = defineEmits<{
 
 const {
   loading, rounds, shortfall, payments, lineEdits, lineCostEdits, lineProductNames,
-  lineBatchNos, lineExpiryDates, offerNote, deliverQtys,
+  lineBatchNos, lineExpiryDates, offerNote, deliverQtys, markQtyEdited,
   lineQtyEdits, newLines, hasUnsavedLineChanges, isRemoved, removeItem, restoreItem, addNewLine, removeNewLine, applyPickedProductToNewLine,
   receivedBy, issuedReceipt,
   payAmount, payMethod, payChequeBank, payChequeNo, payChequeDate, payReference, payRemarks,
@@ -497,7 +497,7 @@ const productName = (id: number | null) =>
                   <td class="text-right">{{ it.qty }}</td>
                   <td class="text-right">{{ it.delivered_qty ?? 0 }}</td>
                   <td class="text-right">{{ remaining(it.id) }}</td>
-                  <td v-if="canDeliver"><v-text-field v-model.number="deliverQtys[it.id]" type="number" min="0" :max="remaining(it.id)" variant="outlined" density="compact" hide-details /></td>
+                  <td v-if="canDeliver"><v-text-field v-model.number="deliverQtys[it.id]" type="number" min="0" :max="remaining(it.id)" variant="outlined" density="compact" hide-details @update:model-value="markQtyEdited(it.id)" /></td>
                 </tr>
               </tbody>
             </v-table>

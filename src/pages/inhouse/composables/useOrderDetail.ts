@@ -102,8 +102,9 @@ export function useOrderDetail(order: () => InhouseOrderType | null, onChanged: 
   const offerNote = ref('')
   // fulfillment panel: qty to deliver now, per line + the consignee's printed name
   const deliverQtys = ref<Record<number, number>>({})
-  /** What the form last filled in per line, to tell an untouched field from an edited one. */
-  const prefilledQtys: Record<number, number> = {}
+  /** Lines the user has typed in: a late stock read never overwrites them. */
+  const editedQtys = new Set<number>()
+  function markQtyEdited(itemId: number) { editedQtys.add(itemId) }
   const receivedBy = ref('')
   // set after a successful delivery so the parent can pop the printable DR
   const issuedReceipt = ref<DeliveryReceiptType | null>(null)
@@ -214,6 +215,7 @@ export function useOrderDetail(order: () => InhouseOrderType | null, onChanged: 
     removedItemIds.value = []
     newLines.value = []
     deliverQtys.value = {}
+    editedQtys.clear()
     receivedBy.value = ''
     issuedReceipt.value = null
     offerNote.value = ''
@@ -244,7 +246,6 @@ export function useOrderDetail(order: () => InhouseOrderType | null, onChanged: 
       lineExpiryDates.value[it.id] = it.product?.expiry_date ?? null
       lineQtyEdits.value[it.id] = it.qty
       deliverQtys.value[it.id] = it.qty - (it.delivered_qty ?? 0)
-      prefilledQtys[it.id] = deliverQtys.value[it.id]
     }
     // Default the next payment to the outstanding balance — staff can lower
     // it for a partial tranche.
@@ -291,7 +292,10 @@ export function useOrderDetail(order: () => InhouseOrderType | null, onChanged: 
   // Advancing the order + minting the PO is the explicit "Re-check stock" button
   // (recheck() → store.recheckStock), never a side effect of viewing.
   async function refreshShortfall(id: number) {
-    shortfall.value = await store.computeShortfall(id)
+    const result = await store.computeShortfall(id)
+    // The dialog stays mounted across orders: a read for an earlier one is dropped.
+    if (order()?.id !== id) return
+    shortfall.value = result
     prefillDeliverable()
   }
 
@@ -302,17 +306,22 @@ export function useOrderDetail(order: () => InhouseOrderType | null, onChanged: 
   // they started editing.
   function prefillDeliverable() {
     const left = new Map(shortfall.value.map((s) => [s.product_id, s.on_hand]))
+    // Two passes: what the user typed is reserved first, then untouched lines
+    // share what is left, so a product's lines never add up to more than its stock.
     for (const it of items.value) {
+      const productId = it.product_id
+      if (!editedQtys.has(it.id) || productId == null || !left.has(productId)) continue
+      left.set(productId, (left.get(productId) ?? 0) - Math.max(0, Number(deliverQtys.value[it.id] ?? 0)))
+    }
+    for (const it of items.value) {
+      if (editedQtys.has(it.id)) continue
       const remainingQty = it.qty - (it.delivered_qty ?? 0)
       const productId = it.product_id
       const take = productId == null || !left.has(productId)
         ? remainingQty
         : Math.max(0, Math.min(remainingQty, left.get(productId) ?? 0))
       if (productId != null && left.has(productId)) left.set(productId, (left.get(productId) ?? 0) - take)
-      const untouched = deliverQtys.value[it.id] === undefined || deliverQtys.value[it.id] === prefilledQtys[it.id]
-      if (!untouched) continue
       deliverQtys.value[it.id] = take
-      prefilledQtys[it.id] = take
     }
   }
   async function loadPayments(id: number) { payments.value = await store.fetchPayments(id) }
@@ -493,8 +502,11 @@ export function useOrderDetail(order: () => InhouseOrderType | null, onChanged: 
 
   async function recheck() {
     const o = order(); if (!o) return
-    shortfall.value = await store.recheckStock(o.id)
-    prefillDeliverable()
+    const result = await store.recheckStock(o.id)
+    if (order()?.id === o.id) {
+      shortfall.value = result
+      prefillDeliverable()
+    }
     onChanged()
   }
 
@@ -592,7 +604,7 @@ export function useOrderDetail(order: () => InhouseOrderType | null, onChanged: 
   return {
     draftPrintDocument,
     loading, rounds, shortfall, payments, lineEdits, lineProductEdits, lineCostEdits, lineProductNames,
-    lineBatchNos, lineExpiryDates, offerNote, deliverQtys,
+    lineBatchNos, lineExpiryDates, offerNote, deliverQtys, markQtyEdited,
     lineQtyEdits, newLines, hasUnsavedLineChanges, isRemoved, removeItem, restoreItem, addNewLine, removeNewLine, applyPickedProductToNewLine,
     receivedBy, issuedReceipt,
     payAmount, payMethod, payReference, payRemarks, payCashAccountId, cashAccountOptions,

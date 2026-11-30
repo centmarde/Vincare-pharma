@@ -496,6 +496,9 @@ export const useARStatementDataStore = defineStore('arStatementData', () => {
     }
   }
 
+  /** A newer selection has started: whatever build is running may no longer publish. */
+  function cancelPending() { latestBuild++ }
+
   /** Clear the statement and say why (e.g. the selected customer could not be looked up). */
   function invalidate(message: string) {
     latestBuild++
@@ -512,5 +515,5 @@ export const useARStatementDataStore = defineStore('arStatementData', () => {
     error.value = ''
   }
 
-  return { register, totals, loading, error, fetchSOARegister, invalidate, resetStore }
+  return { register, totals, loading, error, fetchSOARegister, cancelPending, invalidate, resetStore }
 })

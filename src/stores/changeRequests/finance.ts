@@ -272,6 +272,14 @@ export async function applyExpenseChange(
   const stale = firstStaleField(changes, current, true)
   if (stale) return staleError(stale)
 
+  // The cheque number first, before any ledger change: if another approval
+  // renumbered the voucher meanwhile, this stops with nothing changed. A
+  // retry after it lands passes (the stale check accepts the new number).
+  if (voucher) {
+    const failed = await writeVoucherCheque(voucher, changes)
+    if (failed) return { success: false, error: `${failed} Nothing else was changed.` }
+  }
+
   // What the document becomes. The gate set at propose time is lifted here:
   // nothing else in this path sets a status.
   const txUpdate: Record<string, unknown> = {}
@@ -369,10 +377,6 @@ export async function applyExpenseChange(
           : e.message,
       }
     }
-  }
-  if (voucher) {
-    const failed = await writeVoucherCheque(voucher, changes)
-    if (failed) return { success: false, error: isLedgerEdit ? `The ledger was corrected, but: ${failed} Approve the request again to finish.` : failed }
   }
   if (Object.keys(txUpdate).length) {
     const { error: e } = await supabase.from('transactions').update(txUpdate).eq('id', request.transaction_id)
