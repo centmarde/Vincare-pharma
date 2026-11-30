@@ -171,8 +171,12 @@ export function useChangeRequestContext(request: () => any) {
     }
     if ('__opening_receivable' in rawChanges) {
       if (isVoid) return `Voids opening receivable ${doc}; its opening ledger entry is reversed.`
-      return keys.some((k) => ['original_amount', 'paid_before_cutover', 'credit_memo_amount'].includes(k))
-        ? `Voids ${doc} and records it again with the corrected figures, at the original cutover date.`
+      return keys.some((k) => ['original_amount', 'paid_before_cutover', 'credit_memo_amount', 'credit_memo_no', 'credit_memo_date'].includes(k))
+        ? `Corrects ${doc} itself — it keeps its number. ${
+          keys.some((k) => ['original_amount', 'paid_before_cutover'].includes(k))
+            ? 'If its opening amount changes, the opening ledger entry is reversed and re-posted at the original cutover date.'
+            : 'Its opening ledger entry is unchanged.'
+        }${keys.some((k) => k.startsWith('credit_memo_')) ? ' The credit memo recorded with it is replaced, at the cutover date.' : ''}`
         : `Updates the details on ${doc}. No amounts change.`
     }
 

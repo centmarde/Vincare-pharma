@@ -102,6 +102,9 @@ export function useOrderDetail(order: () => InhouseOrderType | null, onChanged: 
   const offerNote = ref('')
   // fulfillment panel: qty to deliver now, per line + the consignee's printed name
   const deliverQtys = ref<Record<number, number>>({})
+  /** Lines the user has typed in: a late stock read never overwrites them. */
+  const editedQtys = new Set<number>()
+  function markQtyEdited(itemId: number) { editedQtys.add(itemId) }
   const receivedBy = ref('')
   // set after a successful delivery so the parent can pop the printable DR
   const issuedReceipt = ref<DeliveryReceiptType | null>(null)
@@ -129,6 +132,8 @@ export function useOrderDetail(order: () => InhouseOrderType | null, onChanged: 
   const isDelivered = computed(() => status.value === 'delivered')
   const isPartiallyPaid = computed(() => status.value === 'partial')
   const isPaid = computed(() => status.value === 'paid')
+  /** Agreed and not complete: what is on hand can go out now, the rest later. */
+  const canDeliver = computed(() => isReady.value || isAwaitingStock.value)
   // Payment can be recorded once delivery is complete, and again for each
   // further tranche while a balance remains.
   const canRecordPayment = computed(() => isDelivered.value || isPartiallyPaid.value)
@@ -210,6 +215,7 @@ export function useOrderDetail(order: () => InhouseOrderType | null, onChanged: 
     removedItemIds.value = []
     newLines.value = []
     deliverQtys.value = {}
+    editedQtys.clear()
     receivedBy.value = ''
     issuedReceipt.value = null
     offerNote.value = ''
@@ -285,7 +291,39 @@ export function useOrderDetail(order: () => InhouseOrderType | null, onChanged: 
   // Passive: opening an awaiting_stock order only READS the shortfall for display.
   // Advancing the order + minting the PO is the explicit "Re-check stock" button
   // (recheck() → store.recheckStock), never a side effect of viewing.
-  async function refreshShortfall(id: number) { shortfall.value = await store.computeShortfall(id) }
+  async function refreshShortfall(id: number) {
+    const result = await store.computeShortfall(id)
+    // The dialog stays mounted across orders: a read for an earlier one is dropped.
+    if (order()?.id !== id) return
+    shortfall.value = result
+    prefillDeliverable()
+  }
+
+  // While awaiting stock, "Deliver now" starts at what is actually on hand for
+  // each short line (never more than what is left), so delivering what is
+  // available is one click. Lines with enough stock keep their full remainder.
+  // A field the user has typed in is left alone: the stock read can land after
+  // they started editing.
+  function prefillDeliverable() {
+    const left = new Map(shortfall.value.map((s) => [s.product_id, s.on_hand]))
+    // Two passes: what the user typed is reserved first, then untouched lines
+    // share what is left, so a product's lines never add up to more than its stock.
+    for (const it of items.value) {
+      const productId = it.product_id
+      if (!editedQtys.has(it.id) || productId == null || !left.has(productId)) continue
+      left.set(productId, (left.get(productId) ?? 0) - Math.max(0, Number(deliverQtys.value[it.id] ?? 0)))
+    }
+    for (const it of items.value) {
+      if (editedQtys.has(it.id)) continue
+      const remainingQty = it.qty - (it.delivered_qty ?? 0)
+      const productId = it.product_id
+      const take = productId == null || !left.has(productId)
+        ? remainingQty
+        : Math.max(0, Math.min(remainingQty, left.get(productId) ?? 0))
+      if (productId != null && left.has(productId)) left.set(productId, (left.get(productId) ?? 0) - take)
+      deliverQtys.value[it.id] = take
+    }
+  }
   async function loadPayments(id: number) { payments.value = await store.fetchPayments(id) }
 
   /**
@@ -464,7 +502,11 @@ export function useOrderDetail(order: () => InhouseOrderType | null, onChanged: 
 
   async function recheck() {
     const o = order(); if (!o) return
-    shortfall.value = await store.recheckStock(o.id)
+    const result = await store.recheckStock(o.id)
+    if (order()?.id === o.id) {
+      shortfall.value = result
+      prefillDeliverable()
+    }
     onChanged()
   }
 
@@ -562,7 +604,7 @@ export function useOrderDetail(order: () => InhouseOrderType | null, onChanged: 
   return {
     draftPrintDocument,
     loading, rounds, shortfall, payments, lineEdits, lineProductEdits, lineCostEdits, lineProductNames,
-    lineBatchNos, lineExpiryDates, offerNote, deliverQtys,
+    lineBatchNos, lineExpiryDates, offerNote, deliverQtys, markQtyEdited,
     lineQtyEdits, newLines, hasUnsavedLineChanges, isRemoved, removeItem, restoreItem, addNewLine, removeNewLine, applyPickedProductToNewLine,
     receivedBy, issuedReceipt,
     payAmount, payMethod, payReference, payRemarks, payCashAccountId, cashAccountOptions,
@@ -571,7 +613,7 @@ export function useOrderDetail(order: () => InhouseOrderType | null, onChanged: 
     requestedAt, requestNote,
     shortDatedBatches, shortDatedRequest, shortDatedNote,
     loadShortDated, requestShortDatedApproval,
-    items, status, isNegotiating, isAwaitingStock, isReady, isDelivered, isPartiallyPaid, isPaid, canRecordPayment,
+    items, status, isNegotiating, isAwaitingStock, isReady, isDelivered, isPartiallyPaid, isPaid, canRecordPayment, canDeliver,
     proposedTotal, proposedCost, proposedRatio, lineTotal, newLineTotal, ratioLabel, ratioClass, profitLabel, marginLabel, deliveredPct, remaining, balance, paidPct,
     applyPickedProduct, recordCounter, recheck, deliver, recordPayment, notifyPurchasing,
     termsRequest, termsPending, lockPending, unlockPending, lockRejected, unlockRejected, canRequestUnlock,

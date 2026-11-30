@@ -15,8 +15,11 @@ import {
 } from '@/stores/financeData'
 import type { CashClassification } from '@/stores/financeData'
 import { useGLDataStore } from '@/stores/glData'
+import { voucherChequeFor } from '@/stores/disbursementVouchersData'
+import type { VoucherCheque } from '@/stores/disbursementVouchersData'
 import { toLocalISODate } from '@/utils/dateFormats'
 import type { ApplyResult, ChangeRequestType, Diff } from './types'
+import type { ProposedChange } from '@/utils/changeRequests'
 import { prevStatusKey } from './types'
 import {
   stripReservedKeys,
@@ -167,11 +170,46 @@ async function moveCash(
 }
 
 /**
+ * The voucher a document was recorded from, for a cheque-number edit. The
+ * cheque number is printed on the VOUCHER, so a cancelled cheque is
+ * re-numbered there (every line of that voucher shows it).
+ */
+async function voucherForChequeEdit(documentId: number, what: string): Promise<VoucherCheque | { error: string }> {
+  const found = await voucherChequeFor(documentId)
+  if (found.error) return { error: `Could not read the ${what}'s voucher (${found.error}). Nothing was changed — try again.` }
+  if (!found.voucher) return { error: `This ${what} was not recorded from a voucher, so it has no cheque number to change.` }
+  return found.voucher
+}
+
+/** Writes the new cheque number onto the voucher. Returns the error message, or null. */
+async function writeVoucherCheque(voucher: VoucherCheque, changes: ProposedChange): Promise<string | null> {
+  const checkNo = String(toVal(changes, 'check_no') ?? '').trim() || null
+  const where = voucher.dvNo ?? 'the voucher'
+  // Only over the number that was checked: two approvals on the same voucher
+  // (one cheque, several lines) must not both pass and the second overwrite
+  // the first.
+  const base = supabase.from('finance_details').update({ check_no: checkNo }).eq('transaction_id', voucher.voucherId)
+  const guarded = voucher.checkNo == null ? base.is('check_no', null) : base.eq('check_no', voucher.checkNo)
+  const { data: updated, error } = await guarded.select('id')
+  if (error) return `The cheque number on ${where} could not be updated (${error.message}).`
+  if (updated?.length) return null
+  // Nothing matched: either the voucher has no details row yet (insert one)
+  // or its number changed since it was checked (stale).
+  const { data: existing, error: readError } = await supabase
+    .from('finance_details').select('id').eq('transaction_id', voucher.voucherId).maybeSingle()
+  if (readError) return `The cheque number on ${where} could not be updated (${readError.message}).`
+  if (existing) return `The cheque number on ${where} changed since this request was checked — please re-file it.`
+  const { error: insertError } = await supabase
+    .from('finance_details').insert({ transaction_id: voucher.voucherId, check_no: checkNo })
+  return insertError ? `The cheque number on ${where} could not be updated (${insertError.message}).` : null
+}
+
+/**
  * EDIT an expense. Always the SAME document — it keeps its number, its voucher
  * and its history; nothing is voided.
  *
  * - Memo fields (payee, department, OR/SI no., payment method, remarks): updated
- *   in place.
+ *   in place. The cheque number is written to the expense's VOUCHER, where it lives.
  * - Ledger fields (amount, account, cash account, date): updated in place AND
  *   the ledger corrected — the old entry reversed, the corrected one posted by
  *   the app (the projector never re-books a document that has had an entry),
@@ -220,12 +258,27 @@ export async function applyExpenseChange(
     department: fd.department,
     or_si_no: fd.or_si_no,
   }
+  let voucher: VoucherCheque | null = null
+  if ('check_no' in changes) {
+    const found = await voucherForChequeEdit(request.transaction_id, 'expense')
+    if ('error' in found) return { success: false, error: found.error }
+    voucher = found
+    current.check_no = voucher.checkNo
+  }
   // A field already at its new value passes: an earlier approval that
   // stopped part-way applied it. Re-running is safe — the ledger is reversed
   // and re-posted from the live figures, and cash moves from the live figures
   // (nothing, once the document already shows the corrected amount/account).
   const stale = firstStaleField(changes, current, true)
   if (stale) return staleError(stale)
+
+  // The cheque number first, before any ledger change: if another approval
+  // renumbered the voucher meanwhile, this stops with nothing changed. A
+  // retry after it lands passes (the stale check accepts the new number).
+  if (voucher) {
+    const failed = await writeVoucherCheque(voucher, changes)
+    if (failed) return { success: false, error: `${failed} Nothing else was changed.` }
+  }
 
   // What the document becomes. The gate set at propose time is lifted here:
   // nothing else in this path sets a status.
@@ -446,11 +499,27 @@ export async function applySupplierPaymentChange(
     payment_method: cur.payment_method,
     remarks: cur.remarks,
   }
-  const stale = firstStaleField(changes, current)
+  // The cheque number lives on the payment's voucher. It may already show the
+  // new number when an earlier approval stopped part-way, so that one field
+  // accepts its new value as well as its old.
+  const { check_no: chequeChange, ...otherChanges } = changes
+  let voucher: VoucherCheque | null = null
+  if (chequeChange) {
+    const found = await voucherForChequeEdit(request.transaction_id, 'payment')
+    if ('error' in found) return { success: false, error: found.error }
+    voucher = found
+    const chequeStale = firstStaleField({ check_no: chequeChange }, { check_no: voucher.checkNo }, true)
+    if (chequeStale) return staleError(chequeStale)
+  }
+  const stale = firstStaleField(otherChanges, current)
   if (stale) return staleError(stale)
 
-  // Memo-only (method/remarks) → in place, lifting the propose-time gate.
+  // Memo-only (method/remarks/cheque no.) → in place, lifting the propose-time gate.
   if (!('amount' in changes)) {
+    if (voucher) {
+      const failed = await writeVoucherCheque(voucher, changes)
+      if (failed) return { success: false, error: failed }
+    }
     const txUpdate: Record<string, unknown> = {}
     for (const [key, diff] of Object.entries(changes)) {
       if (key === 'payment_method' || key === 'remarks') txUpdate[key] = (diff as Diff).to
@@ -480,6 +549,13 @@ export async function applySupplierPaymentChange(
     // credits 1020 instead of whatever actually paid.
     cashAccountId: cur.cash_account_id ?? null,
     remarks: reissueRemarks(request, toVal(changes, 'remarks') ?? cur.remarks),
+  }
+  // The cheque first, before the payment is voided: a failure here stops with
+  // nothing irreversible done, and a recorded voucher cannot be edited by hand
+  // afterwards. A retry accepts the number already written (see the check above).
+  if (voucher) {
+    const failed = await writeVoucherCheque(voucher, changes)
+    if (failed) return { success: false, error: `${failed} Nothing else was changed.` }
   }
   const v = await voidSupplierPayment(request.transaction_id, userId, reissueReason(request))
   if (!v.success) return v
