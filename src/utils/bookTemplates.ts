@@ -113,6 +113,12 @@ const subLedgerReasons: Record<string, string> = {
   '2065': customerPayment,
   '2010': 'Supplier money goes through Supplier Payments, so the supplier aging moves with it.',
   '3030': 'Current Year Earnings is worked out from the income statement and is never posted to.',
+  // Inventory is perpetual: stock bought goes to 1040 and its cost moves to
+  // 5010 as it is sold. Money credited to either account makes cost of sales
+  // negative — ₱2,099,393.86 "Received from VINCARE PHARMA" credited to
+  // Purchases (JE-2026-02943) turned November's cost of sales to −₱1.5M.
+  '5010': 'Cost of Goods Sold is booked by the system as goods are sold. Money received never goes here.',
+  '5020': 'Purchases is not used — stock bought is carried in Inventory (1040). Money from a supplier goes against Inventory or through Supplier Payments.',
 }
 
 /** Why an account cannot be credited with money received, or null if it can. */

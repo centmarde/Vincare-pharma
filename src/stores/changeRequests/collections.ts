@@ -46,7 +46,7 @@ export async function voidCollection(
 ): Promise<{ success: boolean; error?: string }> {
   const { data: col } = await supabase
     .from('collections')
-    .select('transaction_id, amount, voided_at')
+    .select('transaction_id, amount, voided_at, cash_account_id')
     .eq('id', collectionId)
     .maybeSingle()
   if (!col) return { success: false, error: 'Payment not found.' }
@@ -68,6 +68,22 @@ export async function voidCollection(
     .select('id')
   if (voidErr) return { success: false, error: voidErr.message }
   if (!voided?.length) return { success: false, error: 'This payment has already been voided.' }
+
+  // Take the money back off the account it was deposited into. Recording the
+  // payment added it to cash_accounts.balance; voiding it never took it off, so
+  // every voided payment stayed on the card (BDO 2282 carried ₱26,733 that way
+  // after a reference-number correction voided and re-recorded a cheque). A
+  // credit settlement (credit memo, returned goods, discount) has no account.
+  if (col.cash_account_id != null) {
+    const { data: account } = await supabase
+      .from('cash_accounts').select('balance').eq('id', col.cash_account_id).maybeSingle()
+    const { error: cashErr } = account
+      ? await supabase.from('cash_accounts')
+          .update({ balance: Number(account.balance ?? 0) - Number(col.amount ?? 0) })
+          .eq('id', col.cash_account_id)
+      : { error: { message: 'cash account not found' } }
+    if (cashErr) console.warn(`voidCollection: payment #${collectionId} voided, but its cash account balance was not reduced:`, cashErr.message)
+  }
 
   // A charged sale's balance is derived from its non-voided payments: the void
   // above already put the amount back on what they owe.
