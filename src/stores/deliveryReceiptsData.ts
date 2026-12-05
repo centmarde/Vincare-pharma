@@ -47,6 +47,12 @@ export type CreateDeliveryReceiptPayload = {
   poNo: string | null
   receivedBy: string | null
   lines: { product_id: number | null; qty: number; unit_price: number | null }[]
+  /**
+   * 'YYYY-MM-DD' when the goods went out on an earlier day (a paper DR being
+   * entered late). Omitted for today, so today's receipt keeps its real time.
+   * The ledger books an In-House delivery on this date.
+   */
+  deliveredOn?: string | null
 }
 
 const SELECT_DR =
@@ -155,6 +161,7 @@ export const useDeliveryReceiptsDataStore = defineStore('deliveryReceiptsData', 
         po_no: payload.poNo,
         received_by: payload.receivedBy,
         created_by: userId,
+        ...(payload.deliveredOn ? { created_at: payload.deliveredOn } : {}),
       })
       .select('id')
       .single()

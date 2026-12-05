@@ -255,22 +255,25 @@ export async function fetchSupplierAP() {
   loading.value = true
   clearError()
   try {
-    const [receivedRes, paidRes, suppliersRes] = await Promise.all([
-      supabase.from('transactions').select('supplier_id, total_amount').eq('transaction_type', 'stock_in').neq('status', 'voided'),
-      supabase.from('transactions').select('supplier_id, total_amount').eq('transaction_type', 'supplier_payment').neq('status', 'voided'),
-      supabase.from('suppliers').select('id, name, balance'),
+    // Paged (fetchAllRows throws on a failed page): supplier payments run at
+    // ~50 a week, and past the 1,000 rows one read returns the missing ones
+    // would silently show as still owed.
+    const [receivedRows, paidRows, suppliersRows] = await Promise.all([
+      fetchAllRows<any>(() => supabase.from('transactions').select('id, supplier_id, total_amount')
+        .eq('transaction_type', 'stock_in').neq('status', 'voided').order('id', { ascending: true })),
+      fetchAllRows<any>(() => supabase.from('transactions').select('id, supplier_id, total_amount')
+        .eq('transaction_type', 'supplier_payment').neq('status', 'voided').order('id', { ascending: true })),
+      fetchAllRows<any>(() => supabase.from('suppliers').select('id, name, balance').order('id', { ascending: true })),
     ])
-    if (receivedRes.error) throw receivedRes.error
-    if (paidRes.error) throw paidRes.error
-    if (suppliersRes.error) throw suppliersRes.error
+    const suppliersRes = { data: suppliersRows }
 
     const received = new Map<number, number>()
-    for (const row of (receivedRes.data || []) as any[]) {
+    for (const row of receivedRows) {
       if (row.supplier_id == null) continue
       received.set(row.supplier_id, (received.get(row.supplier_id) ?? 0) + (row.total_amount ?? 0))
     }
     const paid = new Map<number, number>()
-    for (const row of (paidRes.data || []) as any[]) {
+    for (const row of paidRows) {
       if (row.supplier_id == null) continue
       paid.set(row.supplier_id, (paid.get(row.supplier_id) ?? 0) + (row.total_amount ?? 0))
     }

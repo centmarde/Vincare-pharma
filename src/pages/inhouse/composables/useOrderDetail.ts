@@ -13,7 +13,8 @@ import { govtShelfLife } from '@/utils/qualification'
 import { useFinanceDataStore } from '@/stores/financeData'
 import { useAuthUserStore } from '@/stores/authUser'
 import { useConfirmDialog } from '@/composables/useConfirmDialog'
-import { formatCurrency } from '@/utils/helpers'
+import { formatCurrency, toLocalISODate } from '@/utils/helpers'
+import { documentDateProblem } from '@/utils/documentDate'
 import { roundPeso } from '@/stores/shared/collectionSettlement'
 import { chequeLabel, collectionMethodLabel } from '@/utils/paymentMethods'
 import { discountFailedMessage, recordSettlement, settlementProblem, settlementSummary, todayISO } from '@/composables/collectionEntry'
@@ -106,6 +107,9 @@ export function useOrderDetail(order: () => InhouseOrderType | null, onChanged: 
   const editedQtys = new Set<number>()
   function markQtyEdited(itemId: number) { editedQtys.add(itemId) }
   const receivedBy = ref('')
+  // When the goods went out: today, or the date on a paper DR entered late.
+  // The sale books on it.
+  const deliveredOn = ref(todayISO())
   // set after a successful delivery so the parent can pop the printable DR
   const issuedReceipt = ref<DeliveryReceiptType | null>(null)
   // payment panel: government POs are often paid in tranches, not lump-sum
@@ -126,6 +130,14 @@ export function useOrderDetail(order: () => InhouseOrderType | null, onChanged: 
 
   const items = computed(() => order()?.items ?? [])
   const status = computed(() => order()?.status ?? '')
+  /** The earliest a delivery can be dated: the day the order was placed. */
+  const orderDay = computed(() => {
+    const at = order()?.created_at
+    return at ? toLocalISODate(new Date(at)) : undefined
+  })
+  const deliveryDateError = computed(() => documentDateProblem(deliveredOn.value, 'delivery date',
+    { at: order()?.created_at, what: 'order date' }))
+  const deliveryBackdated = computed(() => !!deliveredOn.value && deliveredOn.value !== todayISO())
   const isNegotiating = computed(() => status.value === 'negotiating')
   const isAwaitingStock = computed(() => status.value === 'awaiting_stock')
   const isReady = computed(() => status.value === 'ready')
@@ -217,6 +229,7 @@ export function useOrderDetail(order: () => InhouseOrderType | null, onChanged: 
     deliverQtys.value = {}
     editedQtys.clear()
     receivedBy.value = ''
+    deliveredOn.value = todayISO()
     issuedReceipt.value = null
     offerNote.value = ''
     payReference.value = ''
@@ -517,7 +530,10 @@ export function useOrderDetail(order: () => InhouseOrderType | null, onChanged: 
       .filter((l) => l.qty > 0)
     if (!lines.length) return
     loading.value = true
-    const result = await store.deliver(o.id, lines, { receivedBy: receivedBy.value || undefined })
+    const result = await store.deliver(o.id, lines, {
+      receivedBy: receivedBy.value || undefined,
+      deliveredOn: deliveredOn.value || undefined,
+    })
     if (result.success && result.drId) {
       // Pull the freshly-issued DR so the parent dialog can print it.
       issuedReceipt.value = await drStore.fetchDeliveryReceiptById(result.drId)
@@ -606,7 +622,7 @@ export function useOrderDetail(order: () => InhouseOrderType | null, onChanged: 
     loading, rounds, shortfall, payments, lineEdits, lineProductEdits, lineCostEdits, lineProductNames,
     lineBatchNos, lineExpiryDates, offerNote, deliverQtys, markQtyEdited,
     lineQtyEdits, newLines, hasUnsavedLineChanges, isRemoved, removeItem, restoreItem, addNewLine, removeNewLine, applyPickedProductToNewLine,
-    receivedBy, issuedReceipt,
+    receivedBy, deliveredOn, orderDay, deliveryDateError, deliveryBackdated, issuedReceipt,
     payAmount, payMethod, payReference, payRemarks, payCashAccountId, cashAccountOptions,
     payDiscount, payPaidOn, payProblem,
     payChequeBank, payChequeNo, payChequeDate,

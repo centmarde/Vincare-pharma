@@ -6,6 +6,7 @@ import type { RealtimeChannel } from '@supabase/supabase-js'
 import { useToast } from 'vue-toastification'
 import { useAuthUserStore } from '@/stores/authUser'
 import { fetchAllRows, fetchAllRowsForIds } from '@/stores/shared/paging'
+import { getErrorMessage } from '@/utils/helpers'
 
 const toast = useToast()
 
@@ -28,6 +29,20 @@ export const productPreferenceOptions: { title: string; value: ProductPreference
   { title: 'Generics', value: 'generics' },
   { title: 'Both', value: 'both' },
 ]
+
+/**
+ * The customer categories in use (customers.category is free text). Offered
+ * as picks on every customer form so the same kind of customer is spelled
+ * the same way — the imported book already has "DISPENSING MEDS" beside
+ * "DISPENSING MDS" and a "GOVERNMENT HOSPITA;". Staff may still type a new one.
+ */
+export const customerCategoryOptions = ['DRUGSTORE', 'PRIVATE HOSPITAL', 'GOVERNMENT HOSPITAL', 'DISPENSING MDS', 'LGU']
+
+/** A typed category as stored: trimmed, upper case like the imported ones, blank as null. */
+export const normalizeCustomerCategory = (value: string | null | undefined): string | null => {
+  const v = (value ?? '').trim().replace(/\s+/g, ' ').toUpperCase()
+  return v || null
+}
 
 export const productPreferenceLabel = (value: string | null | undefined): string | null =>
   productPreferenceOptions.find((o) => o.value === value)?.title ?? null
@@ -545,7 +560,7 @@ export const useCustomersDataStore = defineStore('customersData', () => {
           usage.documents ? `${usage.documents} order(s)/sale(s)` : '',
           usage.deliveryReceipts ? `${usage.deliveryReceipts} delivery receipt(s)` : '',
         ].filter(Boolean).join(' and ')
-        toast.error(`This customer has ${parts}, so it cannot be deleted. Keep this copy and delete the other one instead.`, { timeout: 10000 })
+        toast.error(`This customer has ${parts}, so it cannot be deleted. If it is a duplicate, open Duplicates and use Merge into… to move them onto the copy you keep.`, { timeout: 10000 })
         return false
       }
       const { data: customer } = await supabase.from('customers').select('name, department, address').eq('id', id).maybeSingle()
@@ -578,6 +593,94 @@ export const useCustomersDataStore = defineStore('customersData', () => {
     }
   }
 
+  /**
+   * Fold one copy of a customer into another: its orders and sales, delivery
+   * receipts and stock reservations move to the copy being kept, then the
+   * emptied copy is removed.
+   *
+   * Imported duplicates each carry an opening receivable, so none of them
+   * could be deleted ("has 1 order(s)/sale(s)") and staff went round in
+   * circles. Nothing in the ledger changes: entries hang off the orders, not
+   * the customer — only which customer record the orders are filed under.
+   *
+   * The kept copy keeps its own name, address, contact and terms; a field it
+   * has blank is filled from the other copy. Terms rows move over only when
+   * the kept copy has none (two sets would price orders twice over).
+   *
+   * Not atomic (JS-over-RPC convention), but ordered so a failure part-way is
+   * harmless and a retry finishes it: references move first (each move leaves
+   * both copies valid), and the copy is deleted last, only once nothing points
+   * at it any more.
+   */
+  async function mergeCustomer(fromId: number, intoId: number): Promise<{ success: boolean; moved?: Record<string, number>; error?: string }> {
+    if (fromId === intoId) return { success: false, error: 'Pick a different copy to keep.' }
+    loading.value = true
+    clearError()
+    try {
+      const [{ data: from, error: fromError }, { data: into, error: intoError }] = await Promise.all([
+        supabase.from('customers').select('*').eq('id', fromId).maybeSingle(),
+        supabase.from('customers').select('*').eq('id', intoId).maybeSingle(),
+      ])
+      if (fromError || intoError) throw fromError ?? intoError
+      if (!from || !into) return { success: false, error: 'One of the two customers no longer exists. Refresh and try again.' }
+
+      const moved: Record<string, number> = {}
+      for (const table of ['transactions', 'delivery_receipts', 'reserved_products'] as const) {
+        const { data, error: moveError } = await supabase
+          .from(table).update({ customer_id: intoId }).eq('customer_id', fromId).select('id')
+        if (moveError) {
+          return { success: false, error: `Moving its ${table.replace('_', ' ')} failed (${moveError.message}). Nothing was deleted — run the merge again to finish.` }
+        }
+        moved[table] = data?.length ?? 0
+      }
+
+      const { data: keptTerms, error: termsReadError } = await supabase
+        .from('discounts').select('id').eq('customer_id', intoId).limit(1)
+      if (termsReadError) throw termsReadError
+      const { error: termsError } = keptTerms?.length
+        ? await supabase.from('discounts').delete().eq('customer_id', fromId)
+        : await supabase.from('discounts').update({ customer_id: intoId }).eq('customer_id', fromId)
+      if (termsError) return { success: false, error: `Its terms could not be moved (${termsError.message}). Nothing was deleted — run the merge again to finish.` }
+
+      // Blank fields on the kept copy, filled from the other one.
+      const blank = (v: unknown) => v == null || (typeof v === 'string' && v.trim() === '')
+      const fill: Record<string, unknown> = {}
+      for (const [key, value] of Object.entries(from as Record<string, unknown>)) {
+        if (['id', 'name', 'created_at', 'updated_at'].includes(key)) continue
+        if (blank((into as Record<string, unknown>)[key]) && !blank(value)) fill[key] = value
+      }
+      if (Object.keys(fill).length) {
+        const { error: fillError } = await supabase.from('customers').update(fill).eq('id', intoId)
+        if (fillError) console.warn('mergeCustomer: blank fields not filled:', fillError.message)
+      }
+
+      // Only once nothing points at it.
+      const usage = (await fetchCustomerUsage([fromId])).get(fromId)!
+      if (usage.documents || usage.deliveryReceipts) {
+        return { success: false, error: 'Something was still filed under the old copy, so it was not removed. Run the merge again.' }
+      }
+      const { error: deleteError } = await supabase.from('customers').delete().eq('id', fromId)
+      if (deleteError) throw deleteError
+
+      const { user } = await useAuthUserStore().getCurrentUser()
+      const { error: logError } = await supabase.from('logs').insert({
+        created_by: user?.id ?? null, action: 'customer_merged', module: 'customers', transaction_id: null,
+        description: `Merged customer #${fromId} ${from.name ?? ''} into #${intoId}: ${moved.transactions} order(s)/sale(s), `
+          + `${moved.delivery_receipts} DR(s), ${moved.reserved_products} reservation(s) moved`
+          + `${Object.keys(fill).length ? `; filled ${Object.keys(fill).join(', ')}` : ''}`,
+      })
+      if (logError) console.warn('mergeCustomer: activity log insert failed:', logError.message)
+
+      removeLocal(fromId)
+      return { success: true, moved }
+    } catch (err) {
+      handleError(err, 'Failed to merge customers')
+      return { success: false, error: getErrorMessage(err) || 'Failed to merge customers.' }
+    } finally {
+      loading.value = false
+    }
+  }
+
   const resetStore = () => {
     customers.value = []
     currentCustomer.value = undefined
@@ -590,7 +693,7 @@ export const useCustomersDataStore = defineStore('customersData', () => {
     isLoading, hasError,
     pagedCustomers, pagedTotalCount, pagedLoading,
     fetchCustomers, searchCustomers, customerIdsNamed, fetchCustomerAreas, stampDepartmentIfBlank, fetchCustomersRPC,
-    createCustomer, updateCustomer, deleteCustomer, fetchCustomerUsage, fetchNamedCustomers, fetchRebateCustomers,
+    createCustomer, updateCustomer, deleteCustomer, mergeCustomer, fetchCustomerUsage, fetchNamedCustomers, fetchRebateCustomers,
     startRealtime, stopRealtime, clearError, resetStore,
   }
 })

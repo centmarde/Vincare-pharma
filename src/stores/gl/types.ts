@@ -97,6 +97,11 @@ export type ReferenceType =
   // the type would let one document's entry be read as the other's
   // already-booked marker.
   | 'disposal'
+  // One In-House delivery: reference_id is a delivery_receipts id, NOT a
+  // transactions id (the receipt's order is delivery_receipts.order_id).
+  // An order delivered before receipts were booked one by one carries a single
+  // 'sales_invoice' on the order instead.
+  | 'delivery_receipt'
 
 export type JournalEntry = {
   id: number

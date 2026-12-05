@@ -184,6 +184,10 @@ const notSet = (field: string) => `No ${field} set`
                         (Bal: {{ formatCurrency(balanceAmount(item)) }})
                       </span>
                     </div>
+                    <div v-if="item.invoice_date" class="d-flex align-center ga-1 mt-1">
+                      <v-icon size="12" icon="mdi-calendar-outline" />
+                      <span>Invoiced {{ new Date(item.invoice_date).toLocaleDateString() }}</span>
+                    </div>
                     <div
                       v-if="item.due_date"
                       class="d-flex align-center ga-1 mt-1"
@@ -239,6 +243,10 @@ const notSet = (field: string) => `No ${field} set`
             <v-chip v-if="isAwaitingApproval(item.id)" color="info" label size="small" class="ml-1">
               Awaiting Approval
             </v-chip>
+          </template>
+          <template #item.invoice_date="{ item }">
+            <span v-if="item.invoice_date">{{ new Date(item.invoice_date).toLocaleDateString() }}</span>
+            <span v-else class="text-medium-emphasis font-italic">not invoiced</span>
           </template>
           <template #item.due_date="{ item }">
             <div :class="{ 'text-red': isOverdue(item) }">

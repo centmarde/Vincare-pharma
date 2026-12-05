@@ -8,6 +8,9 @@ import { useOpeningReceivablesStore } from '@/stores/openingReceivablesData'
 
 export const headers = [
   { title: 'ORDER #',   key: 'order_no',     sortable: true,  align: 'start' as const },
+  // The order date: today's, or the earlier date entered on Raise Order for a
+  // paper order. Sales book on each delivery receipt's own date.
+  { title: 'DATE',      key: 'created_at',   sortable: true,  align: 'center' as const },
   { title: 'PO #',      key: 'po_no',        sortable: false, align: 'center' as const },
   { title: 'GOVT PR #', key: 'govt_po_no',   sortable: false, align: 'center' as const },
   { title: 'CUSTOMER',  key: 'customer',     sortable: false, align: 'start' as const },

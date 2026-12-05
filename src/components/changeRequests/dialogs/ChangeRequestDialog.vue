@@ -53,7 +53,12 @@ watch(() => props.fields, (fields) => {
 const changedFields = computed(() =>
   props.fields
     // A field missing from the draft was never shown filled in: not a change.
-    .filter((f) => f.key in draft.value && normalize(draft.value[f.key]) !== normalize(f.value))
+    // Nor is one whose value went undefined (an input that unmounted or never
+    // reported) — that is not the user clearing it, and saved as JSON it loses
+    // its `to`, which turned a reference-number fix into "amount changed" and
+    // voided + re-recorded the payment. Clearing a field gives null or ''.
+    .filter((f) => f.key in draft.value && draft.value[f.key] !== undefined
+      && normalize(draft.value[f.key]) !== normalize(f.value))
     .map((f) => ({
       key: f.key,
       label: f.label,

@@ -163,17 +163,6 @@ const emit = defineEmits<{
         />
 
         <v-text-field
-          v-model="form.category"
-          label="Category"
-          placeholder="e.g. DRUGSTORE, PRIVATE HOSPITAL"
-          variant="outlined"
-          density="compact"
-          class="mb-3"
-          hide-details
-          prepend-inner-icon="mdi-shape-outline"
-        />
-
-        <v-text-field
           v-model="form.term_days"
           label="Payment terms"
           placeholder="e.g. 60 Days, COD, Consignment"

@@ -21,6 +21,7 @@ type FilterMatch = boolean | [number, number][]
 
 const REFERENCE_TYPE_OPTIONS: { value: ReferenceType; title: string }[] = [
   { value: 'sales_invoice', title: 'Sales Invoice' },
+  { value: 'delivery_receipt', title: 'Delivery Receipt' },
   { value: 'sales_return', title: 'Sales Return' },
   { value: 'goods_return', title: 'Customer Return' },
   { value: 'payment', title: 'Payment' },

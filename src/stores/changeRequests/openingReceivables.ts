@@ -29,6 +29,7 @@ import type { ApplyResult, ChangeRequestType, Diff } from './types'
 import { prevStatusKey } from './types'
 import { stripReservedKeys, toVal, firstStaleField, staleError, reissueReason, txnLabel, normVal } from './helpers'
 import { restorePrevStatus } from './collections'
+import { formatCurrency } from '@/utils/helpers'
 
 /** The fields a change request on an opening receivable may carry, keyed as the dialog sends them. */
 export const openingReceivableFields = {
@@ -65,6 +66,37 @@ const numOrNull = (v: unknown): number | null => (v === null || v === undefined 
 
 const isValidDate = (iso: string) => /^\d{4}-\d{2}-\d{2}/.test(iso) && !Number.isNaN(new Date(iso).getTime())
 
+type SettlementRow = { amount: number | null; payment_method: string | null; reference_no: string | null; remarks: string | null; voided_at: string | null }
+
+/** The live payments and credits recorded through the system since cutover (not the pre-cutover memo). */
+const settledSince = (rows: SettlementRow[]) => rows.filter((c) => !c.voided_at && !isPreCutoverCredit(c.remarks))
+
+/**
+ * Why a receivable settled since cutover cannot be voided / have its amounts
+ * changed — naming what was applied. It used to say "payments were collected"
+ * even when the only thing applied was a credit memo, and staff could not find
+ * a payment to void. Changing the opening amounts underneath a later credit or
+ * payment would count it twice (a ₱49.22 balance restated as the invoice, with
+ * a ₱585 memo still applied, leaves −₱535.78).
+ */
+function settledSinceMessage(rows: SettlementRow[], balance: number, action: 'void' | 'amounts'): string {
+  const items = settledSince(rows).map((c) => {
+    const kind = c.payment_method === 'credit_memo' ? 'credit memo' : c.payment_method === 'return_credit' ? 'returned goods' : 'payment'
+    return `${c.reference_no || kind} (${kind}, ${formatCurrency(Number(c.amount ?? 0))})`
+  })
+  const what = items.length ? items.join(', ') : 'A payment or credit'
+  const blocked = action === 'void' ? 'it cannot be voided' : 'its opening amounts cannot be changed'
+  return `${what} ${items.length > 1 ? 'have' : 'has'} been applied to this receivable since cutover, so ${blocked} — `
+    + `the balance today is ${formatCurrency(balance)}. If that is wrong, void ${items.length > 1 ? 'those' : 'it'} first, then file the change again.`
+}
+
+async function fetchSettlementRows(orderId: number) {
+  return supabase.from('collections')
+    .select('id, amount, payment_method, reference_no, created_at, remarks, voided_at, void_reason')
+    .eq('transaction_id', orderId)
+    .order('id', { ascending: true })
+}
+
 export async function applyOpeningReceivableChange(request: ChangeRequestType, userId: string): Promise<ApplyResult> {
   const store = useOpeningReceivablesStore()
   const rows = await store.fetchOpeningReceivables()
@@ -73,7 +105,8 @@ export async function applyOpeningReceivableChange(request: ChangeRequestType, u
 
   if (request.request_type === 'void') {
     if (cur.collectedSince > 0.005) {
-      return { success: false, error: 'Payments were collected against this receivable — void those first.' }
+      const { data } = await fetchSettlementRows(cur.id)
+      return { success: false, error: settledSinceMessage((data ?? []) as SettlementRow[], cur.outstanding, 'void') }
     }
     const res = await store.voidOpeningReceivable(cur.id, request.reason || 'Voided via change request')
     return res.success
@@ -172,36 +205,30 @@ async function correctAmountsInPlace(
   const near = (a: number, b: number) => Math.abs(a - b) < 0.005
   const money = (v: unknown) => Math.round(Number(v ?? 0) * 100) / 100
 
-  if (cur.collectedSince > 0.005) {
-    return { success: false, error: 'Payments were collected against this receivable — its amount cannot be changed. Void those payments first.' }
-  }
   if (cur.customerId == null) return { success: false, error: 'This receivable has no customer on record.' }
 
   // ── What is live now ──
   const [entry, creditsRes, detailRes] = await Promise.all([
     store.openingEntryState(cur.id),
-    supabase.from('collections')
-      .select('id, amount, reference_no, created_at, remarks, voided_at, void_reason')
-      .eq('transaction_id', cur.id)
-      .order('id', { ascending: true }),
+    fetchSettlementRows(cur.id),
     supabase.from(isInhouse ? 'inhouse_details' : 'ethical_details')
       .select('amount_paid').eq('transaction_id', cur.id).maybeSingle(),
   ])
-  if ('error' in entry) return { success: false, error: `Could not read its ledger entry (${entry.error}). Nothing was changed — try again.` }
   if (creditsRes.error) return { success: false, error: 'Could not read its credit memo. Nothing was changed — try again.' }
+  const collectionRows = (creditsRes.data ?? []) as any[]
+  // Checked first: whatever the ledger says, a receivable settled since cutover
+  // cannot have its opening amounts changed. Read in the same round as
+  // amount_paid: a payment that slipped in after the list was loaded would
+  // otherwise be counted as paid before cutover.
+  const collectedNow = settledSince(collectionRows)
+    .reduce((sum, c) => sum + Number(c.amount ?? 0), 0)
+  if (collectedNow > 0.005 || cur.collectedSince > 0.005) {
+    return { success: false, error: settledSinceMessage(collectionRows, cur.outstanding, 'amounts') }
+  }
+  if ('error' in entry) return { success: false, error: `Could not read its ledger entry (${entry.error}). Nothing was changed — try again.` }
   if (detailRes.error) return { success: false, error: 'Could not read what was paid on it. Nothing was changed — try again.' }
   if (!entry.cutoverDate) return { success: false, error: 'Its ledger entry could not be found, so it cannot be corrected. Check the General Journal.' }
   const cutover = entry.cutoverDate
-
-  const collectionRows = (creditsRes.data ?? []) as any[]
-  // Read in the same round as amount_paid: a payment that slipped in after the
-  // first check would otherwise be counted as paid before cutover.
-  const collectedNow = collectionRows
-    .filter((c) => !c.voided_at && !isPreCutoverCredit(c.remarks))
-    .reduce((sum, c) => sum + Number(c.amount ?? 0), 0)
-  if (collectedNow > 0.005) {
-    return { success: false, error: 'Payments were collected against this receivable — its amount cannot be changed. Void those payments first.' }
-  }
   const allCredits = collectionRows.filter((c) => isPreCutoverCredit(c.remarks))
   const liveCredits = allCredits.filter((c) => !c.voided_at)
   // The memo as it stood before this request: the live one, or — when an

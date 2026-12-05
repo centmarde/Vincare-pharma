@@ -9,6 +9,7 @@ import { nextDocNumber, insertWithDocRetry, toLocalISODate, getErrorMessage } fr
 import { fetchAllRows } from '@/stores/shared/paging'
 import type { AccountLedgerLine, GLAccount, JournalEntry, JournalLineInput, ReferenceType } from './types'
 import { mapEntryRow } from './helpers'
+import { parseCashLineMemo, useCashAccountLedgerStore } from '@/stores/cashAccountLedgerData'
 import { journal, loading, handleError, clearError } from './state'
 
 const toast = useToast()
@@ -473,6 +474,19 @@ export async function describeReversalImpact(entry: JournalEntry) {
     }
   }
 
+  // A delivery's reference_id is a delivery_receipts id. A receipt is never
+  // voided, so reversing its entry always leaves the goods delivered with
+  // nothing in the ledger for them.
+  if (entry.reference_type === 'delivery_receipt') {
+    const { data: receipt } = await supabase
+      .from('delivery_receipts')
+      .select('id, dr_no')
+      .eq('id', entry.reference_id)
+      .maybeSingle()
+    if (!receipt) return null
+    return { docNo: receipt.dr_no ?? `DR #${receipt.id}`, status: 'delivered', transactionType: 'delivery_receipt' }
+  }
+
   const isReplenishment = entry.reference_type === 'manual'
     && entry.description === 'Petty cash replenishment'
   if (entry.reference_type === 'manual' && !isReplenishment) return null
@@ -490,6 +504,32 @@ export async function describeReversalImpact(entry: JournalEntry) {
   return { docNo, status: data.status as string, transactionType: data.transaction_type as string }
 }
 
+/**
+ * A Book Entry moved a cash account's card when it was posted; its cash line
+ * names the account in the memo (cashLineMemo). Reversing the entry here only
+ * reversed the ledger, so the card kept the money: a ₱10 test "capital
+ * injection" reversed in October still sits on BDO VP 2290. Puts each named
+ * card back by the line's amount. Returns the accounts that could not be
+ * updated (or [] when there was nothing to undo).
+ */
+async function undoCashCardMoves(entryId: number): Promise<string[]> {
+  const { data: lines, error: linesError } = await supabase
+    .from('journal_entry_lines').select('debit, credit, line_memo')
+    .eq('journal_entry_id', entryId).like('line_memo', 'Cash account #%')
+  if (linesError) return ['the cash account named on the entry']
+  const ledger = useCashAccountLedgerStore()
+  const failed: string[] = []
+  for (const line of (lines ?? []) as { debit: number | null; credit: number | null; line_memo: string | null }[]) {
+    const account = parseCashLineMemo(line.line_memo)
+    if (!account) continue
+    const posted = Number(line.debit ?? 0) - Number(line.credit ?? 0)
+    if (!posted) continue
+    const moved = await ledger.adjustCashAccountBalance(account.id, -posted)
+    if (!moved.success) failed.push(account.name)
+  }
+  return failed
+}
+
 export async function reverseEntry(entryId: number) {
   loading.value = true
   clearError()
@@ -502,6 +542,10 @@ export async function reverseEntry(entryId: number) {
     toast.error(result.error || 'Failed to reverse entry.')
     loading.value = false
     return { success: false }
+  }
+  const unmoved = await undoCashCardMoves(entryId)
+  if (unmoved.length) {
+    toast.warning(`Entry reversed, but the balance of ${unmoved.join(', ')} was not put back. Correct it on Cash Accounts.`, { timeout: 12000 })
   }
   toast.success('Entry reversed.')
   loading.value = false

@@ -10,7 +10,8 @@ import { useCustomersDataStore } from '@/stores/customersData'
 import { useStockSourcingStore } from '@/stores/stockSourcingData'
 import { useProductsDataStore } from '@/stores/productsData'
 import type { StockLocationId } from '@/stores/stockSourcingData'
-import { generateNextNumber, insertWithDocRetry } from '@/utils/helpers'
+import { generateNextNumber, insertWithDocRetry, toLocalISODate } from '@/utils/helpers'
+import { documentDateProblem, storedDocumentDate } from '@/utils/documentDate'
 import { useGLDataStore } from '@/stores/glData'
 import { hasPendingTermsRequest, isApprovedLockRequest, unlockBlocker } from '@/stores/shared/termsApprovalGuards'
 import type { OrderPayload } from './types'
@@ -155,9 +156,13 @@ export async function saveDraft(payload: OrderPayload & { draftId?: number }, op
     if (linesError) { handleError(linesError, 'Failed to save draft lines.'); toast.error(linesError.message || 'Failed to save draft lines.'); return { success: false as const } }
 
     // due_date is set at confirm (terms run from the invoice date, not from
-    // when the draft was started); fulfillment_status likewise.
+    // when the draft was started); fulfillment_status likewise. invoice_date is
+    // the day picked on the form for an invoice entered late — null means "the
+    // day it is confirmed". Needs ethical_details.invoice_date
+    // (supabase/schema/20261206_ethical_details_invoice_date.sql).
     const { error: detailsError } = await supabase.from('ethical_details').upsert({
       transaction_id: orderId, terms_days: payload.termsDays ?? 0, due_date: null,
+      invoice_date: payload.invoiceDate ?? null,
       discount_amount: discount, rebate_amount: payload.rebate ?? 0, ads_amount: payload.ads ?? 0,
       fulfillment_status: null, amount_paid: 0, paid_at: null,
     }, { onConflict: 'transaction_id' })
@@ -204,12 +209,24 @@ export async function confirmDraft(
 
     const { data: draft, error: fetchError } = await supabase
       .from('transactions')
-      .select('id, status, ethical_no, outlet_id, warehouse_id, ethical_details(terms_days), transaction_items!transaction_items_transaction_id_fkey(id, product_id, qty_stock_out)')
+      // ethical_details(*), not a column list: a draft confirmed while the
+      // invoice_date column is still missing must invoice today, not fail.
+      .select('id, status, ethical_no, outlet_id, warehouse_id, ethical_details(*), transaction_items!transaction_items_transaction_id_fkey(id, product_id, qty_stock_out)')
       .eq('id', draftId)
       .eq('transaction_type', 'ethical_order')
       .maybeSingle()
     if (fetchError || !draft) { handleError(fetchError, 'Order not found.'); toast.error(fetchError?.message || 'Order not found.'); return { success: false as const } }
     if (draft.status !== 'draft') { toast.error('This order has already been invoiced.'); return { success: false as const } }
+
+    const draftDetails = (draft.ethical_details ?? {}) as unknown as { terms_days?: number | null; invoice_date?: string | null }
+    // The picked invoice date, re-checked here: the draft may have been saved
+    // days ago. A bad one is refused rather than quietly replaced with today.
+    const invoiceDateProblem = documentDateProblem(draftDetails.invoice_date, 'invoice date')
+    if (invoiceDateProblem) { toast.error(invoiceDateProblem); return { success: false as const } }
+    const invoiceDay = draftDetails.invoice_date ?? toLocalISODate(new Date())
+    // Stored bare ('YYYY-MM-DD' = that day in the ledger) only for an earlier
+    // day; today's invoice keeps the real time.
+    const approvedAt = storedDocumentDate(invoiceDay) ?? new Date().toISOString()
 
     const lines = ((draft.transaction_items ?? []) as unknown as { id: number; product_id: number; qty_stock_out: number | null }[])
       .map((li) => ({ id: li.id, product_id: li.product_id, quantity: li.qty_stock_out ?? 0 }))
@@ -246,8 +263,9 @@ export async function confirmDraft(
           status: 'invoiced', updated_at: new Date().toISOString(),
           // The invoice date. created_at is when the DRAFT was started; the
           // GL projector books the sale on approved_at so revenue lands in
-          // the period it was actually invoiced.
-          approved_by: user.id, approved_at: new Date().toISOString(),
+          // the period it was actually invoiced — the picked day for an
+          // invoice entered late. Who approved and when is in the logs.
+          approved_by: user.id, approved_at: approvedAt,
         })
         .eq('id', draftId)
         .eq('status', 'draft')
@@ -300,12 +318,14 @@ export async function confirmDraft(
     }
 
     // Terms run from the invoice date, not from when the draft was started.
-    const termsDays = (draft.ethical_details as unknown as { terms_days: number | null } | null)?.terms_days ?? 0
-    const dueDate = new Date()
-    dueDate.setDate(dueDate.getDate() + termsDays)
+    // Day arithmetic on the calendar date itself, so neither the timezone nor
+    // the hour can shift the due date by one.
+    const termsDays = draftDetails.terms_days ?? 0
+    const [y, m, d] = invoiceDay.split('-').map(Number)
+    const dueDate = toLocalISODate(new Date(y, m - 1, d + termsDays))
     const { error: detailsError } = await supabase
       .from('ethical_details')
-      .update({ due_date: dueDate.toISOString().slice(0, 10), fulfillment_status: anyShort ? 'awaiting_stock' : 'fulfilled' })
+      .update({ due_date: dueDate, fulfillment_status: anyShort ? 'awaiting_stock' : 'fulfilled' })
       .eq('transaction_id', draftId)
     if (detailsError) {
       console.warn('confirmDraft: ethical_details update failed:', detailsError.message)
