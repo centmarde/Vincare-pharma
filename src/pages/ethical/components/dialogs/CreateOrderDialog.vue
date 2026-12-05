@@ -51,6 +51,10 @@ const {
   shortSourcingRows,
   hasSourcingShortfall,
   remarks,
+  invoiceDate,
+  invoiceDateError,
+  invoiceBackdated,
+  today,
   lines,
   subtotal,
   discountRate,
@@ -234,6 +238,19 @@ watch(
             item-value="value"
             class="flex-grow-1"
             hint="Stock is drawn only from here"
+            persistent-hint
+          />
+
+          <!-- The sale books on this day and the terms run from it. Set it to
+               the date on a paper invoice that is being entered late. -->
+          <v-text-field
+            v-model="invoiceDate"
+            label="Invoice date *"
+            type="date"
+            :max="today()"
+            class="flex-grow-1"
+            :error-messages="invoiceDateError ?? undefined"
+            :hint="invoiceBackdated ? 'Back-dated — the sale is recorded on this day.' : 'Today, unless entering a past invoice'"
             persistent-hint
           />
         </div>

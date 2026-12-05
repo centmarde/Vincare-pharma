@@ -473,6 +473,19 @@ export async function describeReversalImpact(entry: JournalEntry) {
     }
   }
 
+  // A delivery's reference_id is a delivery_receipts id. A receipt is never
+  // voided, so reversing its entry always leaves the goods delivered with
+  // nothing in the ledger for them.
+  if (entry.reference_type === 'delivery_receipt') {
+    const { data: receipt } = await supabase
+      .from('delivery_receipts')
+      .select('id, dr_no')
+      .eq('id', entry.reference_id)
+      .maybeSingle()
+    if (!receipt) return null
+    return { docNo: receipt.dr_no ?? `DR #${receipt.id}`, status: 'delivered', transactionType: 'delivery_receipt' }
+  }
+
   const isReplenishment = entry.reference_type === 'manual'
     && entry.description === 'Petty cash replenishment'
   if (entry.reference_type === 'manual' && !isReplenishment) return null

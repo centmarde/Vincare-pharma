@@ -41,18 +41,30 @@ async function paymentsByDocument(ids: number[]): Promise<Map<number, { paid: nu
   return byDoc
 }
 
-/** Latest delivery receipt per In-House order — when its goods last went out. */
-async function lastDeliveryByOrder(orderIds: number[]): Promise<Map<number, string>> {
-  const rows = await fetchAllRowsForIds<{ order_id: number; created_at: string }>(orderIds, (batch) =>
-    supabase.from('delivery_receipts').select('id, order_id, created_at')
+/**
+ * Per In-House order: when its goods last went out (latest delivery receipt)
+ * and what its receipts are worth in all — the amount the ledger has booked to
+ * AR for an order still being delivered (gl_project_events books each receipt).
+ */
+async function deliveriesByOrder(orderIds: number[]): Promise<Map<number, { last: string; value: number }>> {
+  const rows = await fetchAllRowsForIds<{ order_id: number; created_at: string; delivery_receipt_items: { line_total: number | null }[] }>(orderIds, (batch) =>
+    supabase.from('delivery_receipts').select('id, order_id, created_at, delivery_receipt_items(line_total)')
       .in('order_id', batch).order('id', { ascending: true }))
-  const last = new Map<number, string>()
+  const byOrder = new Map<number, { last: string; value: number }>()
   for (const r of rows) {
-    const cur = last.get(Number(r.order_id))
-    if (!cur || r.created_at > cur) last.set(Number(r.order_id), r.created_at)
+    const id = Number(r.order_id)
+    const cur = byOrder.get(id) ?? { last: r.created_at, value: 0 }
+    if (r.created_at > cur.last) cur.last = r.created_at
+    cur.value += (r.delivery_receipt_items ?? []).reduce((s, i) => s + Number(i.line_total ?? 0), 0)
+    byOrder.set(id, cur)
   }
-  return last
+  return byOrder
 }
+
+/** Delivered in full (or paid): an In-House order the ledger booked whole. */
+const inhouseCompleteStatuses = ['delivered', 'paid', 'partial']
+/** Agreed and possibly part-delivered: a receivable only for what has gone out. */
+const inhouseDeliveringStatuses = ['awaiting_stock', 'ready']
 
 const daysSince = (dateISO: string, now: number) => Math.floor((now - new Date(dateISO).getTime()) / 86400000)
 
@@ -96,7 +108,10 @@ function chargeDueDate(saleDate: string, termText: string | null | undefined): s
  * Every open receivable, or one customer's. THROWS if any part is unreadable —
  * an aging missing a source reads as "they owe less" rather than as an error.
  */
-async function buildARRows(customerId: number | null = null): Promise<ARAgingRow[]> {
+async function buildARRows(
+  customerId: number | null = null,
+  { includePartDelivered = true }: { includePartDelivered?: boolean } = {},
+): Promise<ARAgingRow[]> {
   const [ethical, inhouse, posCharges] = await Promise.all([
     fetchAllRows<any>(() => {
       let q = supabase.from('transactions')
@@ -108,14 +123,17 @@ async function buildARRows(customerId: number | null = null): Promise<ARAgingRow
     fetchAllRows<any>(() => {
       let q = supabase.from('transactions')
         .select('id, inhouse_no, created_at, total_amount, customer_id, inhouse_details(amount_paid, due_date), status, customer:customer_id(name, term_days)')
-        // Must match gl_project_events' own in-house recognition gate: AR/revenue
-        // isn't booked until delivery (the invoice point for a govt contract), so
-        // an order still raised/negotiating/agreed/awaiting_stock/ready has no GL
-        // impact yet and isn't a receivable — counting it here overstated AR by
-        // ~20M against orders nothing has shipped for. 'paid' stays in the list
-        // (harmless — filtered by the balance<=0.01 check below) so a rounding
-        // underpayment still surfaces.
-        .eq('transaction_type', 'inhouse_order').in('status', ['delivered', 'paid', 'partial'])
+        // Must match gl_project_events' own in-house recognition: AR/revenue is
+        // booked at delivery (the invoice point for a govt contract), so an order
+        // raised/negotiating with nothing shipped has no GL impact and isn't a
+        // receivable — counting it here overstated AR by ~20M against orders
+        // nothing had shipped for. An agreed order still delivering
+        // (awaiting_stock/ready) is owed for its delivery receipts so far, which
+        // is what the ledger books (below). 'paid' stays in the list (harmless —
+        // filtered by the balance<=0.01 check below) so a rounding underpayment
+        // still surfaces.
+        .eq('transaction_type', 'inhouse_order')
+        .in('status', includePartDelivered ? [...inhouseCompleteStatuses, ...inhouseDeliveringStatuses] : inhouseCompleteStatuses)
       if (customerId != null) q = q.eq('customer_id', customerId)
       return q.order('id', { ascending: true })
     }),
@@ -128,9 +146,9 @@ async function buildARRows(customerId: number | null = null): Promise<ARAgingRow
       return q.order('id', { ascending: true })
     }),
   ])
-  const [payments, lastDelivery] = await Promise.all([
+  const [payments, deliveries] = await Promise.all([
     paymentsByDocument([...ethical, ...inhouse, ...posCharges].map((r) => Number(r.id))),
-    lastDeliveryByOrder(inhouse.map((r) => Number(r.id))),
+    deliveriesByOrder(inhouse.map((r) => Number(r.id))),
   ])
 
   const now = Date.now()
@@ -156,15 +174,20 @@ async function buildARRows(customerId: number | null = null): Promise<ARAgingRow
     // aged from the document date, which would invent a deadline nobody
     // agreed to. customers.term_days cannot fill the gap — it is free text
     // ('Consignment', '30 - 60 Days') with no number to count from.
+    const delivery = deliveries.get(Number(r.id))
+    // Still delivering: owed only what its receipts carried so far.
+    const stillDelivering = !inhouseCompleteStatuses.includes(r.status)
+    if (stillDelivering && !delivery?.value) continue
     const row = agingRow({
       id: r.id, source: 'inhouse_order', reference_no: r.inhouse_no,
       customer_id: r.customer_id ?? null, customer_name: r.customer?.name ?? null,
-      total_amount: r.total_amount ?? 0, amount_paid: r.inhouse_details?.amount_paid ?? 0,
+      total_amount: stillDelivering ? Math.round(delivery!.value * 100) / 100 : (r.total_amount ?? 0),
+      amount_paid: r.inhouse_details?.amount_paid ?? 0,
       due_date: r.inhouse_details?.due_date ?? null,
       // The last delivery receipt; an order delivered before DRs existed (or an
       // opening receivable) falls back to its own date. Not updated_at — a
       // payment moves that.
-      delivered_at: lastDelivery.get(Number(r.id)) ?? r.created_at ?? null,
+      delivered_at: delivery?.last ?? r.created_at ?? null,
       term_text: r.customer?.term_days ?? null,
       last_payment_at: payments.get(Number(r.id))?.last ?? null,
     }, now)
@@ -210,7 +233,10 @@ export async function fetchARAging() {
  */
 export async function fetchCustomerReceivables(customerId: number): Promise<ARAgingRow[] | null> {
   try {
-    const rows = await buildARRows(customerId)
+    // Credits are applied against an order's full total, and an In-House order
+    // takes money only once it is fully delivered — so an order still being
+    // delivered is not offered here, only shown in the aging.
+    const rows = await buildARRows(customerId, { includePartDelivered: false })
     return rows.sort((a, b) => String(a.delivered_at ?? '').localeCompare(String(b.delivered_at ?? '')))
   } catch (err) {
     console.error('fetchCustomerReceivables:', err)
@@ -263,7 +289,9 @@ export async function fetchReceivableDetail(
 
     const isSale = source === 'sale'
     const ext = isSale ? {} : (t[source === 'ethical_order' ? 'ethical_details' : 'inhouse_details'] ?? {})
-    const total = t.total_amount ?? 0
+    // An In-House order still being delivered is owed only what has gone out —
+    // the same figure as its aging row and its ledger entries.
+    const stillDelivering = source === 'inhouse_order' && inhouseDeliveringStatuses.includes(t.status)
 
     // Ethical bills what was ordered and a POS sale what was rung up (both
     // qty_stock_out); In-House bills what was delivered.
@@ -272,8 +300,13 @@ export async function fetchReceivableDetail(
       unit: li.products?.unit ?? null,
       qty: (source === 'inhouse_order' ? li.actual_count_stock_out : li.qty_stock_out) ?? 0,
       unit_price: li.unit_price ?? 0,
-      line_total: li.line_total ?? 0,
+      line_total: stillDelivering
+        ? Math.round((li.actual_count_stock_out ?? 0) * (li.unit_price ?? 0) * 100) / 100
+        : li.line_total ?? 0,
     }))
+    const total = stillDelivering
+      ? Math.round(lines.reduce((s, l) => s + l.line_total, 0) * 100) / 100
+      : t.total_amount ?? 0
 
     const payments: ARReceivablePayment[] = (paymentsRes.data || []).map((p: any) => ({
       id: p.id,

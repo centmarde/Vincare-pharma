@@ -3,6 +3,7 @@
 // Finance and Executive dashboards.
 
 import { supabase } from '@/lib/supabase'
+import { fetchAllRows, fetchAllRowsForIds } from '@/stores/shared/paging'
 import { useGLDataStore } from '@/stores/glData'
 import type {
   DateRange, GLBalanceSheet, GLIncomeStatement, PnLByOutletRow, PnLSummary, TrialBalanceLine,
@@ -19,47 +20,50 @@ const getGLStore = () => (glStore ??= useGLDataStore())
 // place (dropping it is a schema change) but is no longer written to.
 
 // Revenue split by channel, derived from the GL so it ties to the same
-// netSales the Income Statement reports. The projector books every revenue
-// channel (POS sale, ethical order, in-house order) identically — account
-// 4010, reference_type 'sales_invoice', reference_id = the source
-// transactions.id — so the channel is recovered by looking the source
-// document back up rather than by re-reading operational tables.
+// netSales the Income Statement reports. The projector books POS sales, Ethical
+// orders and the older In-House orders as account 4010, reference_type
+// 'sales_invoice', reference_id = the source transactions.id — so the channel
+// is recovered by looking the source document back up rather than by
+// re-reading operational tables. An In-House delivery booked receipt by receipt
+// is 'delivery_receipt' (reference_id = a delivery_receipts id): always In-House.
 //
 // Gross of sales returns: 4020 is a separate contra account netted at
 // statement level, not attributable to a channel here.
 export async function fetchRevenueByChannel(from?: string, to?: string): Promise<PnLByOutletRow[]> {
-  let linesQ = supabase.from('journal_entry_lines')
-    .select('credit, journal_entry:journal_entry_id!inner(reference_id, reference_type, entry_date, status)')
-    .eq('account_code', '4010')
-    .eq('journal_entry.reference_type', 'sales_invoice')
-    // POSTED only. This sums CREDITS on sales_invoice entries, so a reversal
-    // never offsets anything here: a void's reversal is posted as
-    // 'sales_return' (filtered out above) and its 4010 line is a debit. Counting
-    // the 'reversed' original therefore added every voided sale back in as
-    // revenue. Dropping reversed originals is what nets a void to zero here.
-    .eq('journal_entry.status', 'posted')
-  if (from) linesQ = linesQ.gte('journal_entry.entry_date', from)
-  if (to) linesQ = linesQ.lte('journal_entry.entry_date', to)
+  // Paged: a year holds well over the 1,000 rows one response returns, and the
+  // cut-off is silent — the channels would sum to less than net sales.
+  const rows = await fetchAllRows<any>(() => {
+    let linesQ = supabase.from('journal_entry_lines')
+      .select('id, credit, journal_entry:journal_entry_id!inner(reference_id, reference_type, entry_date, status)')
+      .eq('account_code', '4010')
+      .in('journal_entry.reference_type', ['sales_invoice', 'delivery_receipt'])
+      // POSTED only. This sums CREDITS on sale entries, so a reversal never
+      // offsets anything here: a void's reversal is posted as 'sales_return'
+      // (filtered out above) and its 4010 line is a debit. Counting the
+      // 'reversed' original therefore added every voided sale back in as
+      // revenue. Dropping reversed originals is what nets a void to zero here.
+      .eq('journal_entry.status', 'posted')
+    if (from) linesQ = linesQ.gte('journal_entry.entry_date', from)
+    if (to) linesQ = linesQ.lte('journal_entry.entry_date', to)
+    return linesQ.order('id', { ascending: true })
+  })
+  if (!rows.length) return []
 
-  const { data: lines, error: linesErr } = await linesQ
-  if (linesErr) throw linesErr
+  const isDelivery = (line: any) => line.journal_entry?.reference_type === 'delivery_receipt'
+  const sourceIds = [...new Set(rows.filter(r => !isDelivery(r)).map(r => r.journal_entry?.reference_id).filter(Boolean))] as number[]
+  const sources = await fetchAllRowsForIds<{ id: number; transaction_type: string }>(sourceIds, (batch) =>
+    supabase.from('transactions').select('id, transaction_type').in('id', batch).order('id', { ascending: true }))
 
-  const rows = (lines ?? []) as any[]
-  const sourceIds = [...new Set(rows.map(r => r.journal_entry?.reference_id).filter(Boolean))]
-  if (!sourceIds.length) return []
-
-  const { data: sources, error: srcErr } = await supabase
-    .from('transactions').select('id, transaction_type').in('id', sourceIds)
-  if (srcErr) throw srcErr
-
-  const typeById = new Map(((sources ?? []) as any[]).map(t => [t.id, t.transaction_type]))
+  const typeById = new Map(sources.map(t => [t.id, t.transaction_type]))
   const channelOf: Record<string, PnLByOutletRow['outlet']> = {
     sale: 'EXELMED', ethical_order: 'ETHICAL', inhouse_order: 'INHOUSE',
   }
 
   const totals = new Map<PnLByOutletRow['outlet'], number>()
   for (const line of rows) {
-    const channel = channelOf[typeById.get(line.journal_entry?.reference_id) ?? ''] ?? 'OTHER'
+    const channel = isDelivery(line)
+      ? 'INHOUSE'
+      : channelOf[typeById.get(line.journal_entry?.reference_id) ?? ''] ?? 'OTHER'
     totals.set(channel, (totals.get(channel) ?? 0) + Number(line.credit ?? 0))
   }
   return [...totals.entries()]

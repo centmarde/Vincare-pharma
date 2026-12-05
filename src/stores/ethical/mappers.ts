@@ -35,6 +35,12 @@ export function mapRow(row: any): EthicalOrderType {
     ads_amount:     adsAmount,
     terms_days:     details.terms_days ?? null,
     due_date:       details.due_date ?? null,
+    // approved_at first: once invoiced it IS the booked date (confirmDraft sets
+    // it to the picked day). A draft has none, so its picked day stands in.
+    invoice_date:   row.approved_at
+      ?? details.invoice_date
+      ?? (row.status === 'draft' ? null : row.created_at),
+    picked_invoice_date: details.invoice_date ?? null,
     amount_paid:    details.amount_paid ?? 0,
     paid_at:        details.paid_at ?? null,
     created_by:     row.created_by,

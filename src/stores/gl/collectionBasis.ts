@@ -17,6 +17,9 @@ import { projectEvents } from './journal'
 
 const arCode = '1030'
 const saleReferenceTypes = ['sales_invoice', 'sales_return']
+/** One In-House delivery. Its reference_id is a delivery_receipts id, so it is
+ *  matched to its order through the receipt, never as an order id. */
+const deliveryReferenceType = 'delivery_receipt'
 
 type EntryLine = { account_code: string; debit: number | null; credit: number | null }
 type LedgerEntry = {
@@ -125,14 +128,15 @@ export async function computeCollectionStatements(
   const inSpan = await fetchAllRows<LedgerEntry>(() => supabase
     .from('journal_entries')
     .select(entrySelect)
-    .in('reference_type', [...saleReferenceTypes, 'collection'])
+    .in('reference_type', [...saleReferenceTypes, deliveryReferenceType, 'collection'])
     .in('status', ['posted', 'reversed'])
     .gte('entry_date', from)
     .lte('entry_date', to)
     .order('id', { ascending: true }))
   const touchesAR = (e: LedgerEntry) => (e.lines ?? []).some((l) => l.account_code === arCode)
   // POS sales never touch AR (paid on the spot), so they stay exactly as booked.
-  const creditSales = inSpan.filter((e) => saleReferenceTypes.includes(e.reference_type) && touchesAR(e))
+  const isSale = (e: LedgerEntry) => saleReferenceTypes.includes(e.reference_type) || e.reference_type === deliveryReferenceType
+  const creditSales = inSpan.filter((e) => isSale(e) && touchesAR(e))
   const collectionEntries = inSpan.filter((e) => e.reference_type === 'collection')
 
   // Sales booked by manual journal entry stay as booked (no collection data
@@ -166,12 +170,29 @@ export async function computeCollectionStatements(
     .in('status', ['posted', 'reversed'])
     .lte('entry_date', to)
     .order('id', { ascending: true }))
+  // An In-House order booked delivery by delivery: its sale entries are keyed
+  // on its delivery receipts, not on the order.
+  const receipts = await fetchAllRowsForIds<{ id: number; order_id: number }>(orderIds, (batch) => supabase
+    .from('delivery_receipts').select('id, order_id').in('order_id', batch).order('id', { ascending: true }))
+  const orderOfReceipt = new Map(receipts.map((r) => [Number(r.id), Number(r.order_id)]))
+  const deliveryEntries = await fetchAllRowsForIds<LedgerEntry>([...orderOfReceipt.keys()], (batch) => supabase
+    .from('journal_entries')
+    .select(entrySelect)
+    .eq('reference_type', deliveryReferenceType)
+    .in('reference_id', batch)
+    .in('status', ['posted', 'reversed'])
+    .lte('entry_date', to)
+    .order('id', { ascending: true }))
+
   const entriesByOrder = new Map<number, LedgerEntry[]>()
-  for (const e of orderEntries) {
-    const list = entriesByOrder.get(Number(e.reference_id)) ?? []
+  const addToOrder = (orderId: number | undefined, e: LedgerEntry) => {
+    if (orderId == null) return
+    const list = entriesByOrder.get(orderId) ?? []
     list.push(e)
-    entriesByOrder.set(Number(e.reference_id), list)
+    entriesByOrder.set(orderId, list)
   }
+  for (const e of orderEntries) addToOrder(Number(e.reference_id), e)
+  for (const e of deliveryEntries) addToOrder(orderOfReceipt.get(Number(e.reference_id)), e)
   const orderFacts = new Map<number, { ar: number; opening: boolean; lines: Map<string, number> }>()
   for (const [orderId, entries] of entriesByOrder) {
     const allLines = entries.flatMap((e) => e.lines ?? [])

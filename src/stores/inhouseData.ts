@@ -15,6 +15,7 @@ import type { CustomerType } from '@/stores/customersData'
 import type { Shortfall, CanvassQuote, CanvassSelection, CanvassPRResult } from '@/utils/canvassTypes'
 import { govtShelfLife, QUALIFICATION_MONTHS } from '@/utils/qualification'
 import { describeProduct, formatCurrency } from '@/utils/helpers'
+import { documentDateProblem, storedDocumentDate } from '@/utils/documentDate'
 import { isCreditSettlement, paymentDiscount } from '@/utils/paymentMethods'
 import { collectionCreatedAt, paidBeforeDocument, paidSoFar, paymentDateProblem, roundPeso, saveOrderBalance, settleAgainst } from '@/stores/shared/collectionSettlement'
 import type { ChequeDetails } from '@/utils/paymentMethods'
@@ -698,7 +699,10 @@ export const useInhouseDataStore = defineStore('inhouseData', () => {
   const deliver = async (
     orderId: number,
     lines: { item_id: number; qty: number }[],
-    opts: { receivedBy?: string; remarks?: string } = {},
+    // deliveredOn: 'YYYY-MM-DD' for goods that went out on an earlier day (a
+    // paper DR entered late); omit for today. The DR — and so the sale in the
+    // ledger — is dated on it.
+    opts: { receivedBy?: string; remarks?: string; deliveredOn?: string } = {},
   ) => {
     loading.value = true
     clearError()
@@ -707,7 +711,7 @@ export const useInhouseDataStore = defineStore('inhouseData', () => {
 
     const { data: order, error: fetchError } = await supabase
       .from('transactions')
-      .select('id, status, customer_id, po_no, inhouse_no')
+      .select('id, status, customer_id, po_no, inhouse_no, created_at')
       .eq('id', orderId)
       .eq('transaction_type', 'inhouse_order')
       .maybeSingle()
@@ -716,12 +720,21 @@ export const useInhouseDataStore = defineStore('inhouseData', () => {
       loading.value = false; return { success: false }
     }
     // Awaiting stock may deliver what is on hand now; each line is still
-    // checked against the stock there (below), and the order is marked
-    // delivered — and booked — only once every line is complete.
+    // checked against the stock there (below). The order is marked delivered
+    // only once every line is complete, but each delivery receipt books its own
+    // sale in the ledger as it is issued (gl_project_events, 'delivery_receipt').
     if (order.status !== 'ready' && order.status !== 'delivered' && order.status !== 'awaiting_stock') {
       toast.error('Order is not ready for delivery.')
       loading.value = false; return { success: false }
     }
+    const deliveryProblem = documentDateProblem(opts.deliveredOn, 'delivery date',
+      { at: order.created_at as string, what: 'order date' })
+    if (deliveryProblem) {
+      toast.error(deliveryProblem)
+      loading.value = false; return { success: false }
+    }
+    // Today's delivery keeps the real time; only an earlier day carries its date.
+    const deliveredOn = storedDocumentDate(opts.deliveredOn) ?? null
 
     // Read ONCE for the whole order, not per line: the approval is a
     // per-order decision ("this order may ship short-dated stock"), and asking
@@ -925,6 +938,7 @@ export const useInhouseDataStore = defineStore('inhouseData', () => {
     const drResponse = await drStore.createDeliveryReceipt({
       orderId, orderNo: order.inhouse_no, source: 'inhouse_order', customerId: order.customer_id,
       poNo: order.po_no || null, receivedBy: opts.receivedBy || null, lines: drLines,
+      deliveredOn,
     }, user.id)
     if (!drResponse.success) {
       // Stock has left the shelf by now; without a receipt nothing would
