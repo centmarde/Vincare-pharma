@@ -1,7 +1,7 @@
 import { computed, ref, watch } from 'vue'
 import { storeToRefs } from 'pinia'
 import { useToast } from 'vue-toastification'
-import { useCustomersDataStore } from '@/stores/customersData'
+import { normalizeCustomerCategory, useCustomersDataStore } from '@/stores/customersData'
 import { useDiscountsDataStore } from '@/stores/discountsData'
 import type { CustomerType, CreateCustomerData } from '@/stores/customersData'
 import { useCustomerTerms } from '@/composables/useCustomerTerms'
@@ -174,10 +174,12 @@ export function useSalesCustomers() {
       return false
     }
 
+    const category = normalizeCustomerCategory(form.value.category)
     const payload = editingId.value
-      ? { ...form.value, ...customerTerms.customerColumns() }
+      ? { ...form.value, category, ...customerTerms.customerColumns() }
       : {
           ...form.value,
+          category,
           ...customerTerms.customerColumns(),
           department: 'pos',
         }

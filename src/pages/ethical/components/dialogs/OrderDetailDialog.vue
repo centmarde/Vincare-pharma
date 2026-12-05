@@ -137,6 +137,13 @@ watch(
             <div class="text-body-2">Medical Sales Representative: <strong>{{ order.agent?.name }}</strong></div>
           </v-col>
           <v-col cols="12" sm="6" md="4">
+            <div class="text-body-2">
+              Invoice Date:
+              <strong v-if="order.invoice_date">{{ new Date(order.invoice_date).toLocaleDateString() }}</strong>
+              <span v-else class="text-medium-emphasis font-italic">not invoiced yet</span>
+            </div>
+          </v-col>
+          <v-col cols="12" sm="6" md="4">
             <div class="text-body-2">Due Date: <strong :class="{ 'text-error': isOverdue }">{{ order.due_date ? new Date(order.due_date).toLocaleDateString() : '—' }}</strong></div>
           </v-col>
           <v-col cols="12" sm="6" md="4">

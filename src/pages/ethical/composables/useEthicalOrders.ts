@@ -39,6 +39,9 @@ export function useEthicalOrders() {
     { title: 'MSR', key: 'agent.name' },
     { title: 'Total', key: 'total_amount', align: 'end' as const },
     { title: 'Balance', key: 'balance', align: 'end' as const },
+    // The day the sale is dated on (and its terms run from): the invoice date
+    // picked for a paper invoice entered late, else the day it was invoiced.
+    { title: 'Invoice Date', key: 'invoice_date', width: '120px' },
     { title: 'Due Date', key: 'due_date', width: '120px' },
     { title: 'Status', key: 'status', width: '120px' },
   ]

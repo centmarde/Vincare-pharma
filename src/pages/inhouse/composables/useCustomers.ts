@@ -1,7 +1,7 @@
 import { ref, computed, watch } from 'vue'
 import { storeToRefs } from 'pinia'
 import { useToast } from 'vue-toastification'
-import { useCustomersDataStore } from '@/stores/customersData'
+import { normalizeCustomerCategory, useCustomersDataStore } from '@/stores/customersData'
 import { useDiscountsDataStore } from '@/stores/discountsData'
 import type { CustomerType, CreateCustomerData } from '@/stores/customersData'
 import { useCustomerDelete } from '@/composables/useCustomerDelete'
@@ -57,6 +57,7 @@ const emptyForm = (): CreateCustomerData => ({
 
   area: '',
   term_days: null,
+  category: null,
 
   owner_name: null,
   owner_contact_no: null,
@@ -183,6 +184,7 @@ export function useCustomers() {
 
       area: customer.area,
       term_days: customer.term_days,
+      category: customer.category,
 
       owner_name: customer.owner_name,
       owner_contact_no: customer.owner_contact_no,
@@ -220,10 +222,12 @@ export function useCustomers() {
       return false
     }
 
+    const category = normalizeCustomerCategory(form.value.category)
     const payload = editingId.value
-      ? { ...form.value, ...customerTerms.customerColumns() }
+      ? { ...form.value, category, ...customerTerms.customerColumns() }
       : {
           ...form.value,
+          category,
           ...customerTerms.customerColumns(),
           department: 'inhouse',
         }

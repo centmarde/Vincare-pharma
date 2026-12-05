@@ -2,6 +2,8 @@ import { computed, ref, watch } from 'vue'
 import { useCustomersDataStore } from '@/stores/customersData'
 import type { CustomerType, CustomerUsage } from '@/stores/customersData'
 import { useCustomerDelete } from '@/composables/useCustomerDelete'
+import { useConfirmDialog } from '@/composables/useConfirmDialog'
+import { useToast } from 'vue-toastification'
 import { customerNameKey, getErrorMessage } from '@/utils/helpers'
 
 /** One copy in a group of customers sharing a name. */
@@ -29,6 +31,8 @@ const groupsPerPage = 10
 export function useCustomerDuplicates(department: 'inhouse' | 'ethical') {
   const store = useCustomersDataStore()
   const { confirmAndDelete } = useCustomerDelete()
+  const { confirmDialog } = useConfirmDialog()
+  const toast = useToast()
 
   const open = ref(false)
   const loading = ref(false)
@@ -63,7 +67,7 @@ export function useCustomerDuplicates(department: 'inhouse' | 'ethical') {
             const blockedReason = !own
               ? 'Belongs to another channel'
               : u.documents || u.deliveryReceipts
-                ? `Has ${[u.documents ? `${u.documents} order/sale` : '', u.deliveryReceipts ? `${u.deliveryReceipts} DR` : ''].filter(Boolean).join(', ')} — keep this one`
+                ? `Has ${[u.documents ? `${u.documents} order/sale` : '', u.deliveryReceipts ? `${u.deliveryReceipts} DR` : ''].filter(Boolean).join(', ')} — merge it instead`
                 : null
             return { customer, usage: u, inScope: own, blockedReason }
           }),
@@ -104,8 +108,44 @@ export function useCustomerDuplicates(department: 'inhouse' | 'ethical') {
     if (page.value > pageCount.value) page.value = pageCount.value
   }
 
+  /** The copies a copy can be merged into: the others in its group this page may touch. */
+  function mergeTargets(group: DuplicateGroup, copy: DuplicateCopy) {
+    return group.copies.filter((c) => c.inScope && c.customer.id !== copy.customer.id)
+  }
+
+  /**
+   * Fold `copy` into `keep`, after saying exactly what moves. For copies that
+   * each carry orders — none of them can be deleted, so this is the only way
+   * to end up with one customer.
+   */
+  async function merge(copy: DuplicateCopy, keep: DuplicateCopy) {
+    if (!copy.inScope || !keep.inScope) return
+    const what = [
+      copy.usage.documents ? `${copy.usage.documents} order/sale${copy.usage.documents === 1 ? '' : 's'}` : '',
+      copy.usage.deliveryReceipts ? `${copy.usage.deliveryReceipts} delivery receipt${copy.usage.deliveryReceipts === 1 ? '' : 's'}` : '',
+    ].filter(Boolean).join(' and ') || 'nothing on record'
+    const lines = [
+      `Merge #${copy.customer.id} into #${keep.customer.id}?`,
+      '',
+      `Moves: ${what}, from #${copy.customer.id} (${copy.customer.contact_no || 'no contact'}) to #${keep.customer.id} (${keep.customer.contact_no || 'no contact'}).`,
+      `#${keep.customer.id} keeps its own name, address, contact and terms; anything it has blank is filled from #${copy.customer.id}.`,
+      `#${copy.customer.id} is then removed. The orders, their payments and the ledger are not changed — only the customer they are filed under.`,
+    ]
+    const ok = await confirmDialog(lines.join('\n'), { title: 'Merge customers', confirmText: 'Merge' })
+    if (!ok) return
+    const result = await store.mergeCustomer(copy.customer.id, keep.customer.id)
+    if (!result.success) {
+      toast.error(result.error ?? 'Could not merge the customers.', { timeout: 12000 })
+      return
+    }
+    toast.success(`#${copy.customer.id} merged into #${keep.customer.id}.`)
+    changed.value += 1
+    await load()
+    if (page.value > pageCount.value) page.value = pageCount.value
+  }
+
   return {
     open, loading, error, groups, search, page, pageCount, pagedGroups, extraCopies, changed,
-    openView, load, remove,
+    openView, load, remove, mergeTargets, merge,
   }
 }

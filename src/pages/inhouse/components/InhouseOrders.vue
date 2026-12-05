@@ -126,6 +126,10 @@ const notSet = (field: string) => `No ${field} set`
                         {{ item.customer?.name || notSet('customer') }}
                       </span>
                     </div>
+                    <div v-if="item.created_at" class="d-flex align-center ga-1 mt-1">
+                      <v-icon size="12" icon="mdi-calendar-outline" />
+                      <span>Ordered {{ new Date(item.created_at).toLocaleDateString() }}</span>
+                    </div>
                     <div v-if="docRefs(item)" class="d-flex align-center ga-1 mt-1">
                       <v-icon size="12" icon="mdi-file-document-outline" />
                       <span>{{ docRefs(item) }}</span>
@@ -159,6 +163,7 @@ const notSet = (field: string) => `No ${field} set`
           class="orders-table"
         >
           <template #item.order_no="{ item }"><span class="font-weight-medium">{{ item.order_no }}</span></template>
+          <template #item.created_at="{ item }">{{ item.created_at ? new Date(item.created_at).toLocaleDateString() : '—' }}</template>
           <template #item.po_no="{ item }">{{ item.po_no ?? '—' }}</template>
           <template #item.govt_po_no="{ item }">{{ item.govt_po_no ?? '—' }}</template>
           <template #item.customer="{ item }">{{ item.customer?.name ?? '—' }}</template>

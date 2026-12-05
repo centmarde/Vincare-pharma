@@ -19,7 +19,7 @@ const emit = defineEmits<{
 }>()
 
 const { mobile } = useDisplay()
-const { loading, error, groups, search, page, pageCount, pagedGroups, extraCopies, changed, openView, load, remove } =
+const { loading, error, groups, search, page, pageCount, pagedGroups, extraCopies, changed, openView, load, remove, mergeTargets, merge } =
   useCustomerDuplicates(props.department)
 
 watch(() => props.modelValue, (isOpen) => { if (isOpen) void openView() }, { immediate: true })
@@ -43,7 +43,8 @@ const channelLabel = (department: string | null) =>
           <div class="text-h6 font-weight-bold">Duplicate customers</div>
           <div class="text-caption text-medium-emphasis">
             Customers with the same name. Compare the copies — a different address is usually a separate branch, not a
-            duplicate. A copy with orders, sales or delivery receipts can't be deleted; keep that one.
+            duplicate. A copy with orders, sales or delivery receipts can't be deleted; use Merge into… to move them onto
+            the copy you keep.
           </div>
         </div>
         <v-btn icon="mdi-close" variant="text" size="small" @click="emit('update:modelValue', false)" />
@@ -114,18 +115,37 @@ const channelLabel = (department: string | null) =>
                   <span v-else class="text-medium-emphasis">never</span>
                 </td>
                 <td class="text-right text-no-wrap">
-                  <v-btn
-                    v-if="!copy.blockedReason"
-                    size="small"
-                    variant="tonal"
-                    color="error"
-                    class="text-none"
-                    prepend-icon="mdi-delete-outline"
-                    @click="remove(copy)"
-                  >
-                    Delete
-                  </v-btn>
-                  <span v-else class="text-caption text-medium-emphasis">{{ copy.blockedReason }}</span>
+                  <div class="d-flex justify-end align-center ga-2">
+                    <v-menu v-if="copy.inScope && mergeTargets(group, copy).length">
+                      <template #activator="{ props: menuProps }">
+                        <v-btn v-bind="menuProps" size="small" variant="tonal" class="text-none" prepend-icon="mdi-call-merge">
+                          Merge into…
+                        </v-btn>
+                      </template>
+                      <v-list density="compact">
+                        <v-list-subheader>Keep this copy instead</v-list-subheader>
+                        <v-list-item
+                          v-for="target in mergeTargets(group, copy)"
+                          :key="target.customer.id"
+                          :title="`#${target.customer.id} · ${target.customer.contact_no || 'no contact'}`"
+                          :subtitle="`${target.usage.documents} order/sale · ${target.customer.address || 'no address'}`"
+                          @click="merge(copy, target)"
+                        />
+                      </v-list>
+                    </v-menu>
+                    <v-btn
+                      v-if="!copy.blockedReason"
+                      size="small"
+                      variant="tonal"
+                      color="error"
+                      class="text-none"
+                      prepend-icon="mdi-delete-outline"
+                      @click="remove(copy)"
+                    >
+                      Delete
+                    </v-btn>
+                    <span v-else-if="!copy.inScope" class="text-caption text-medium-emphasis">{{ copy.blockedReason }}</span>
+                  </div>
                 </td>
               </tr>
             </tbody>
