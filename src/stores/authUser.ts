@@ -106,6 +106,28 @@ export const useAuthUserStore = defineStore('authUser', () => {
     }
   }
 
+  // Reset password — sends a password reset email to the user.
+  // The user clicks the link in the email to set a new password.
+  async function resetPassword(email: string) {
+    loading.value = true
+    try {
+      const { error } = await supabase.auth.resetPasswordForEmail(email, {
+        redirectTo: `${window.location.origin}/auth/reset-password`,
+      })
+
+      if (error) {
+        return { error }
+      }
+
+      return { success: true }
+    } catch (error) {
+      console.error('Error sending password reset email:', error)
+      return { error }
+    } finally {
+      loading.value = false
+    }
+  }
+
   async function signOut() {
     loading.value = true
     try {
@@ -376,6 +398,7 @@ export const useAuthUserStore = defineStore('authUser', () => {
     // Actions
     registerUser,
     signIn,
+    resetPassword,
     signOut,
     initializeAuth,
     getUser,

@@ -196,6 +196,7 @@ declare module 'vue-router/auto-routes' {
     '/purchasing/ProcurementRequestsView': RouteRecordInfo<'/purchasing/ProcurementRequestsView', '/purchasing/ProcurementRequestsView', Record<never, never>, Record<never, never>>,
     '/purchasing/PurchaseOrdersView': RouteRecordInfo<'/purchasing/PurchaseOrdersView', '/purchasing/PurchaseOrdersView', Record<never, never>, Record<never, never>>,
     '/purchasing/PurchasingListView': RouteRecordInfo<'/purchasing/PurchasingListView', '/purchasing/PurchasingListView', Record<never, never>, Record<never, never>>,
+    '/ResetPasswordView': RouteRecordInfo<'/ResetPasswordView', '/ResetPasswordView', Record<never, never>, Record<never, never>>,
     '/sales/components/OutletCRUD': RouteRecordInfo<'/sales/components/OutletCRUD', '/sales/components/OutletCRUD', Record<never, never>, Record<never, never>>,
     '/sales/components/OutletForm': RouteRecordInfo<'/sales/components/OutletForm', '/sales/components/OutletForm', Record<never, never>, Record<never, never>>,
     '/sales/components/OutletInventory': RouteRecordInfo<'/sales/components/OutletInventory', '/sales/components/OutletInventory', Record<never, never>, Record<never, never>>,
