@@ -22,7 +22,7 @@ export const authGuard = async (
   next: NavigationGuardNext,
 ) => {
   const isLoggedIn = localStorage.getItem('access_token') !== null
-  const publicPages = ['/', '/auth']
+  const publicPages = ['/', '/auth', '/auth/reset-password']
   const toast = useToast()
 
   // If user is not authenticated and trying to access protected page

@@ -63,6 +63,20 @@
 
         <v-row no-gutters>
           <v-col cols="12" class="text-center">
+            <v-btn
+              variant="text"
+              color="light"
+              size="small"
+              class="mb-6"
+              @click="openForgotPasswordDialog"
+            >
+              Forgot your password?
+            </v-btn>
+          </v-col>
+        </v-row>
+
+        <v-row no-gutters>
+          <v-col cols="12" class="text-center">
             <span class="text-body-2 text-medium-emphasis"> Don't have an account? </span>
             <v-btn variant="text" size="small" class="ml-1" @click="$emit('switch-to-register')">
               Sign Up
@@ -71,6 +85,48 @@
         </v-row>
       </v-container>
     </v-form>
+
+    <!-- Forgot Password Dialog -->
+    <v-dialog v-model="forgotPasswordDialog" max-width="400">
+      <v-card rounded="lg">
+        <v-card-title class="text-h6 font-weight-bold">Reset Password</v-card-title>
+        <v-card-text class="pa-4">
+          <p class="text-body-2 mb-6">Enter your email address and we will send you a link to reset your password.</p>
+          <v-form ref="forgotFormRef" v-model="forgotFormValid">
+            <v-container class="pa-0">
+              <v-text-field
+                v-model="forgotPasswordForm.email"
+                label="Email"
+                type="email"
+                variant="outlined"
+                density="comfortable"
+                :rules="[requiredValidator, emailValidator]"
+                :error-messages="forgotPasswordErrors.email"
+                prepend-inner-icon="mdi-email"
+                class="mb-6"
+                autofocus
+              />
+            </v-container>
+          </v-form>
+        </v-card-text>
+        <v-card-actions>
+          <v-spacer />
+          <v-btn variant="text" color="light" size="small" @click="closeForgotPasswordDialog">
+            Cancel
+          </v-btn>
+          <v-btn
+            variant="elevated"
+            color="on-primary"
+            size="small"
+            :loading="forgotPasswordLoading"
+            :disabled="!forgotFormValid || forgotPasswordLoading"
+            @click="handleForgotPassword"
+          >
+            Send Reset Link
+          </v-btn>
+        </v-card-actions>
+      </v-card>
+    </v-dialog>
   </v-card-text>
 </template>
 
@@ -102,6 +158,18 @@ const formRef = ref()
 const formValid = ref(false)
 const loading = ref(false)
 const showPassword = ref(false)
+
+// Forgot password
+const forgotPasswordDialog = ref(false)
+const forgotPasswordLoading = ref(false)
+const forgotFormRef = ref()
+const forgotFormValid = ref(false)
+const forgotPasswordForm = reactive({
+  email: '',
+})
+const forgotPasswordErrors = reactive({
+  email: '',
+})
 
 // Form data
 const loginForm = reactive({
@@ -162,6 +230,52 @@ const handleLogin = async () => {
     toast.error(error.message || 'An unexpected error occurred')
   } finally {
     loading.value = false
+  }
+}
+
+// Forgot password methods
+const openForgotPasswordDialog = () => {
+  forgotPasswordForm.email = ''
+  forgotPasswordErrors.email = ''
+  forgotFormRef.value?.resetValidation()
+  forgotPasswordDialog.value = true
+}
+
+const closeForgotPasswordDialog = () => {
+  forgotPasswordDialog.value = false
+}
+
+const clearForgotPasswordErrors = () => {
+  forgotPasswordErrors.email = ''
+}
+
+const handleForgotPassword = async () => {
+  if (!forgotFormValid.value) {
+    toast.error('Please enter a valid email address')
+    return
+  }
+
+  // Normalize email to avoid case-sensitive reset issues
+  const normalizedEmail = forgotPasswordForm.email.trim().toLowerCase()
+
+  forgotPasswordLoading.value = true
+  clearForgotPasswordErrors()
+
+  try {
+    const result = await authStore.resetPassword(normalizedEmail)
+
+    if (result.error) {
+      const errorMessage = getErrorMessage(result.error)
+      toast.error(errorMessage || 'Failed to send reset link')
+      forgotPasswordErrors.email = errorMessage
+    } else {
+      toast.success('Password reset link sent! Please check your email.')
+      closeForgotPasswordDialog()
+    }
+  } catch (error: any) {
+    toast.error(error.message || 'An unexpected error occurred')
+  } finally {
+    forgotPasswordLoading.value = false
   }
 }
 

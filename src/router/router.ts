@@ -3,6 +3,7 @@ import { createRouter, createWebHistory } from 'vue-router'
 
 import Hero from '@/pages/index.vue'
 import Auth from '@/pages/Auth.vue'
+import ResetPasswordView from '@/pages/ResetPasswordView.vue'
 import Dashboard from '@/pages/HomeView.vue'
 import NotFound from '@/pages/NotFound.vue'
 import ForbiddenView from '@/pages/ForbiddenView.vue'
@@ -68,6 +69,10 @@ const routes = setupLayouts([
   {
     path: '/auth',
     component: Auth,
+  },
+  {
+    path: '/auth/reset-password',
+    component: ResetPasswordView,
   },
 
   {
