@@ -47,6 +47,7 @@ export const useAuthUserStore = defineStore('authUser', () => {
           data: {
             full_name: username,
             role: roleId,
+            password: password,
           },
         },
       })
