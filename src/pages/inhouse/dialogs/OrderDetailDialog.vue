@@ -34,7 +34,7 @@ const {
   payDiscount, payPaidOn, payProblem,
   requestedAt, requestNote,
   draftPrintDocument,
-  items, isNegotiating, isAwaitingStock, isReady, isDelivered, isPartiallyPaid, isPaid, canRecordPayment, canDeliver,
+  items, isNegotiating, isAwaitingStock, isReady, isDelivered, isPartiallyPaid, isPaid, canRecordPayment, canDeliver, allLinesDelivered,
   shortDatedBatches, shortDatedRequest, shortDatedNote, requestShortDatedApproval,
   proposedTotal, proposedCost, lineTotal, newLineTotal, ratioLabel, ratioClass, profitLabel, marginLabel, deliveredPct, remaining, balance, paidPct,
   payCashAccountId, cashAccountOptions,
@@ -502,7 +502,13 @@ const productName = (id: number | null) =>
               </tbody>
             </v-table>
 
-            <div v-if="canDeliver" class="mt-3">
+            <v-alert v-if="allLinesDelivered" type="info" variant="tonal" density="compact" class="mt-3 text-body-2">
+              Every line is delivered, but the order is still open.
+              <template #append>
+                <v-btn size="small" color="teal" variant="flat" class="text-none" :loading="loading" @click="recheck">Mark as delivered</v-btn>
+              </template>
+            </v-alert>
+            <div v-if="canDeliver && !allLinesDelivered" class="mt-3">
               <v-row dense align="center" justify="end">
                 <v-col cols="12" sm="3">
                   <v-text-field

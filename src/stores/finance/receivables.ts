@@ -61,6 +61,19 @@ async function deliveriesByOrder(orderIds: number[]): Promise<Map<number, { last
   return byOrder
 }
 
+/**
+ * The orders (of these) the ledger booked whole — one live sales_invoice entry
+ * on the order — rather than receipt by receipt. THROWS if unreadable, like
+ * the other aging reads: a guess would show the wrong amount owed.
+ */
+async function bookedWholeOrders(orderIds: number[]): Promise<Set<number>> {
+  const rows = await fetchAllRowsForIds<{ reference_id: number }>(orderIds, (batch) =>
+    supabase.from('journal_entries').select('id, reference_id')
+      .eq('reference_type', 'sales_invoice').eq('status', 'posted').is('reverses_entry', null)
+      .in('reference_id', batch).order('id', { ascending: true }))
+  return new Set(rows.map((r) => Number(r.reference_id)))
+}
+
 /** Delivered in full (or paid): an In-House order the ledger booked whole. */
 const inhouseCompleteStatuses = ['delivered', 'paid', 'partial']
 /** Agreed and possibly part-delivered: a receivable only for what has gone out. */
@@ -159,6 +172,7 @@ async function buildARRows(
     paymentsByDocument([...ethical, ...inhouse, ...posCharges].map((r) => Number(r.id))),
     deliveriesByOrder(inhouse.map((r) => Number(r.id))),
   ])
+  const bookedWhole = await bookedWholeOrders([...deliveries.keys()])
 
   const now = Date.now()
   const rows: ARAgingRow[] = []
@@ -187,12 +201,13 @@ async function buildARRows(
     // Still delivering: owed only what its receipts carried so far.
     const stillDelivering = isStillDelivering('inhouse_order', r.status)
     if (stillDelivering && !delivery?.value) continue
-    // What the ledger booked: an order with delivery receipts is booked receipt
-    // by receipt, so it is owed what its receipts carried — even once marked
-    // delivered (a receipt short of the order would otherwise show more owed
-    // than AR holds). Orders delivered before receipts existed, or booked whole
-    // (their one receipt carries the full total), keep the order total.
-    const owed = delivery?.value ? Math.round(delivery.value * 100) / 100 : (r.total_amount ?? 0)
+    // What the ledger booked. An order booked receipt by receipt is owed what
+    // its receipts carried — even once marked delivered, and even ₱0 for
+    // free-goods receipts — so aging and AR agree. An order with no receipts
+    // (delivered before they existed) or with a live whole-order entry (booked
+    // that way before per-receipt booking) keeps the order total.
+    const receiptBooked = delivery != null && !bookedWhole.has(Number(r.id))
+    const owed = receiptBooked && delivery ? Math.round(delivery.value * 100) / 100 : (r.total_amount ?? 0)
     const row = agingRow({
       id: r.id, source: 'inhouse_order', reference_no: r.inhouse_no,
       customer_id: r.customer_id ?? null, customer_name: r.customer?.name ?? null,

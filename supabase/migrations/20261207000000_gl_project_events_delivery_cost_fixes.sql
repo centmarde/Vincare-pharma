@@ -16,14 +16,15 @@
 --    orders that have receipts, nothing else would book it. The cost is now
 --    worked out first; a receipt books AR/revenue when it has a value, cost
 --    of goods when it has a cost, and is skipped only when it has neither.
--- 2. A receipt line names a product, not an order line. When an order carries
---    the same product on two lines (different prices, different cost
---    snapshots), every receipt line took the first line's cost. It is now
---    matched on product AND unit price (the receipt line carries the order
---    line's price), falling back to the product alone, then the product's own
---    cost — the same preference gl_sum_cost uses. Two lines of one product at
---    the same price but different costs still take the first; nothing on the
---    receipt tells them apart.
+-- 2. A receipt line named a product, not an order line. When an order carries
+--    the same product on two lines with different cost snapshots, every
+--    receipt line took the first line's cost. Deliveries now record the order
+--    line (delivery_receipt_items.order_item_id) and its cost is used; older
+--    receipts without it match on product AND unit price, then product alone,
+--    then the product's own cost — the same preference gl_sum_cost uses.
+--
+-- ⚠️ RUN supabase/schema/20261209_delivery_receipt_items_order_item_id.sql FIRST:
+-- this reads that column, and a missing column fails every receipt silently.
 --
 -- Nothing already booked changes: a receipt that has an entry is skipped.
 
@@ -272,9 +273,12 @@ begin
     if exists (select 1 from journal_entries where reference_type='sales_invoice' and reference_id=r.order_id
                and status='posted' and reverses_entry is null) then continue; end if;
     begin
-      -- CHANGED (20261207 delivery cost): cost first, matched to the order line
-      -- by product AND unit price, then product alone, then the product's cost.
+      -- CHANGED (20261207 delivery cost): cost first — the receipt line's own
+      -- order line when it records one (order_item_id, schema 20261209), else
+      -- matched by product AND unit price, then product alone, then the product's cost.
       select coalesce(sum(dri.qty * coalesce(
+               (select ti.cost_price from transaction_items ti
+                 where ti.id = dri.order_item_id and ti.cost_price is not null),
                (select ti.cost_price from transaction_items ti
                  where ti.transaction_id = r.order_id and ti.product_id = dri.product_id
                    and ti.unit_price is not distinct from dri.unit_price

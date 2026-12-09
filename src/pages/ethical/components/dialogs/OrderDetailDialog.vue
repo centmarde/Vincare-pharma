@@ -142,7 +142,7 @@ watch(
               Invoice Date:
               <strong v-if="order.invoice_date">{{ formatDocumentDate(order.invoice_date) }}</strong>
               <span v-if="order.invoice_date && order.status === 'draft'" class="text-caption text-medium-emphasis"> (on approval)</span>
-              <span v-else class="text-medium-emphasis font-italic">not invoiced yet</span>
+              <span v-if="!order.invoice_date" class="text-medium-emphasis font-italic">not invoiced yet</span>
             </div>
           </v-col>
           <v-col cols="12" sm="6" md="4">

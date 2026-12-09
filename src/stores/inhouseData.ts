@@ -650,6 +650,27 @@ export const useInhouseDataStore = defineStore('inhouseData', () => {
       .maybeSingle()
     if (fetchError || !order) { handleError(fetchError, 'Failed to recheck stock'); return [] }
 
+    // Every line already delivered: the order is complete, not short. deliver()
+    // leaves an order open when it can't re-read the lines after the last DR;
+    // without this the order would sit at ready/awaiting_stock with nothing
+    // left to deliver. Closed the same way deliver() closes it.
+    const { data: lines, error: linesError } = await supabase
+      .from('transaction_items').select('qty_stock_out, actual_count_stock_out').eq('transaction_id', orderId)
+    const allDelivered = !linesError && !!lines?.length
+      && (lines as { qty_stock_out: number | null; actual_count_stock_out: number | null }[])
+        .every((l) => (l.actual_count_stock_out ?? 0) >= (l.qty_stock_out ?? 0))
+    if (allDelivered) {
+      const finalPo = !order.po_no ? await generateDocNumber('PO', getLatestReferenceNo) : undefined
+      await supabase
+        .from('transactions')
+        .update({ status: 'delivered', updated_at: new Date().toISOString(), ...(finalPo ? { po_no: finalPo } : {}) })
+        .eq('id', orderId)
+        .eq('transaction_type', 'inhouse_order')
+        .in('status', ['awaiting_stock', 'ready'])
+      await fetchOrders()
+      return []
+    }
+
     const shortfall = await computeShortfall(orderId)
 
     // Shortfall just resolved (stock arrived) and agreeOrder withheld po_no
@@ -934,7 +955,7 @@ export const useInhouseDataStore = defineStore('inhouseData', () => {
     }
 
     // Issue the DR document (dedicated delivery_receipts tables, owned by drStore).
-    const drLines = planned.map((l) => ({ product_id: l.product_id, qty: l.qty, unit_price: l.unit_price }))
+    const drLines = planned.map((l) => ({ product_id: l.product_id, qty: l.qty, unit_price: l.unit_price, order_item_id: l.item_id }))
     const drResponse = await drStore.createDeliveryReceipt({
       orderId, orderNo: order.inhouse_no, source: 'inhouse_order', customerId: order.customer_id,
       poNo: order.po_no || null, receivedBy: opts.receivedBy || null, lines: drLines,

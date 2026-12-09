@@ -146,6 +146,13 @@ export function useOrderDetail(order: () => InhouseOrderType | null, onChanged: 
   const isPaid = computed(() => status.value === 'paid')
   /** Agreed and not complete: what is on hand can go out now, the rest later. */
   const canDeliver = computed(() => isReady.value || isAwaitingStock.value)
+  /**
+   * Still open, yet every line is fully delivered — left that way when the
+   * last delivery couldn't re-read its lines. recheck() then closes it as
+   * delivered (inhouseData.recheckStock).
+   */
+  const allLinesDelivered = computed(() =>
+    canDeliver.value && items.value.length > 0 && items.value.every((i) => (i.delivered_qty ?? 0) >= i.qty))
   // Payment can be recorded once delivery is complete, and again for each
   // further tranche while a balance remains.
   const canRecordPayment = computed(() => isDelivered.value || isPartiallyPaid.value)
@@ -636,7 +643,7 @@ export function useOrderDetail(order: () => InhouseOrderType | null, onChanged: 
     requestedAt, requestNote,
     shortDatedBatches, shortDatedRequest, shortDatedNote,
     loadShortDated, requestShortDatedApproval,
-    items, status, isNegotiating, isAwaitingStock, isReady, isDelivered, isPartiallyPaid, isPaid, canRecordPayment, canDeliver,
+    items, status, isNegotiating, isAwaitingStock, isReady, isDelivered, isPartiallyPaid, isPaid, canRecordPayment, canDeliver, allLinesDelivered,
     proposedTotal, proposedCost, proposedRatio, lineTotal, newLineTotal, ratioLabel, ratioClass, profitLabel, marginLabel, deliveredPct, remaining, balance, paidPct,
     applyPickedProduct, recordCounter, recheck, deliver, recordPayment, notifyPurchasing,
     termsRequest, termsPending, lockPending, unlockPending, lockRejected, unlockRejected, canRequestUnlock,

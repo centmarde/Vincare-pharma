@@ -18,6 +18,7 @@ import {
 } from './helpers'
 import { reverseProjectedEntry } from './ledger'
 import { chequeFor, chequeProblem } from '@/utils/paymentMethods'
+import { formatCurrency } from '@/utils/helpers'
 
 // ── In-house payment / Ethical collection (both are `collections` rows) ─────
 // request.transaction_id is the ORDER's transaction id (it has to be — the
@@ -64,7 +65,7 @@ export async function voidCollection(
   userId: string,
   kind: CollectionKind,
   reason: string | null,
-): Promise<{ success: boolean; error?: string }> {
+): Promise<{ success: boolean; error?: string; warning?: string }> {
   const { data: col } = await supabase
     .from('collections')
     .select('transaction_id, amount, voided_at, cash_account_id')
@@ -95,14 +96,28 @@ export async function voidCollection(
   // every voided payment stayed on the card (BDO 2282 carried ₱26,733 that way
   // after a reference-number correction voided and re-recorded a cheque). A
   // credit settlement (credit memo, returned goods, discount) has no account.
+  // If the card still can't be reduced, the void stands (its ledger entry is
+  // already reversed) but the missed deduction is logged for reconciliation
+  // and handed back as a warning, never silently dropped.
+  let warning: string | undefined
   if (col.cash_account_id != null) {
-    const reduced = await reduceCashBalance(Number(col.cash_account_id), Number(col.amount ?? 0))
-    if (!reduced.ok) console.warn(`voidCollection: payment #${collectionId} voided, but its cash account balance was not reduced:`, reduced.error)
+    const amount = Number(col.amount ?? 0)
+    const reduced = await reduceCashBalance(Number(col.cash_account_id), amount)
+    if (!reduced.ok) {
+      console.warn(`voidCollection: payment #${collectionId} voided, but its cash account balance was not reduced:`, reduced.error)
+      warning = `The payment was voided, but its cash account (#${col.cash_account_id}) still shows the ${formatCurrency(amount)}. `
+        + 'Reduce it on Cash Accounts; this is in the activity log.'
+      const { error: logError } = await supabase.from('logs').insert({
+        created_by: userId, action: 'cash_balance_not_adjusted', module: 'finance', transaction_id: col.transaction_id,
+        description: `Payment #${collectionId} voided (${formatCurrency(amount)}) but cash account #${col.cash_account_id} was not reduced: ${reduced.error}`,
+      })
+      if (logError) console.warn('voidCollection: reconciliation log not written:', logError.message)
+    }
   }
 
   // A charged sale's balance is derived from its non-voided payments: the void
   // above already put the amount back on what they owe.
-  if (kind === 'pos') return { success: true }
+  if (kind === 'pos') return { success: true, warning }
 
   // Roll the order back: subtract the voided amount, re-derive status.
   const detailsTable = kind === 'inhouse' ? 'inhouse_details' : 'ethical_details'
@@ -132,7 +147,7 @@ export async function voidCollection(
     .update({ status: newStatus, updated_at: nowIso })
     .eq('id', orderId)
   if (sErr) console.warn('voidCollection: status rollback failed:', sErr.message)
-  return { success: true }
+  return { success: true, warning }
 }
 
 /**
@@ -199,7 +214,7 @@ export async function applyCollectionChange(
     // The order's own void rolls its status back; a charged sale's 'change_request'
     // gate has to be lifted here.
     if (kind === 'pos') await restorePrevStatus(request)
-    return { success: true, resultRef: request.from_transaction_no ?? undefined }
+    return { success: true, resultRef: request.from_transaction_no ?? undefined, warning: v.warning }
   }
 
   const changes = stripReservedKeys(request.proposed_changes ?? {})
@@ -300,6 +315,7 @@ export async function applyCollectionChange(
   return {
     success: true,
     resultId: (res as any).paymentId ?? (res as any).collectionId ?? undefined,
+    warning: v.warning,
   }
 }
 
