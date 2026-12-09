@@ -66,6 +66,15 @@ const inhouseCompleteStatuses = ['delivered', 'paid', 'partial']
 /** Agreed and possibly part-delivered: a receivable only for what has gone out. */
 const inhouseDeliveringStatuses = ['awaiting_stock', 'ready']
 
+/**
+ * An In-House order still being delivered: in the aging for what has gone out,
+ * but nothing can be applied to it yet — payment waits for full delivery, and
+ * a credit memo is refused against it for the same reason.
+ */
+export function isStillDelivering(source: string | null | undefined, status: string | null | undefined): boolean {
+  return source === 'inhouse_order' && inhouseDeliveringStatuses.includes(status ?? '')
+}
+
 const daysSince = (dateISO: string, now: number) => Math.floor((now - new Date(dateISO).getTime()) / 86400000)
 
 /**
@@ -176,12 +185,18 @@ async function buildARRows(
     // ('Consignment', '30 - 60 Days') with no number to count from.
     const delivery = deliveries.get(Number(r.id))
     // Still delivering: owed only what its receipts carried so far.
-    const stillDelivering = !inhouseCompleteStatuses.includes(r.status)
+    const stillDelivering = isStillDelivering('inhouse_order', r.status)
     if (stillDelivering && !delivery?.value) continue
+    // What the ledger booked: an order with delivery receipts is booked receipt
+    // by receipt, so it is owed what its receipts carried — even once marked
+    // delivered (a receipt short of the order would otherwise show more owed
+    // than AR holds). Orders delivered before receipts existed, or booked whole
+    // (their one receipt carries the full total), keep the order total.
+    const owed = delivery?.value ? Math.round(delivery.value * 100) / 100 : (r.total_amount ?? 0)
     const row = agingRow({
       id: r.id, source: 'inhouse_order', reference_no: r.inhouse_no,
       customer_id: r.customer_id ?? null, customer_name: r.customer?.name ?? null,
-      total_amount: stillDelivering ? Math.round(delivery!.value * 100) / 100 : (r.total_amount ?? 0),
+      total_amount: owed,
       amount_paid: r.inhouse_details?.amount_paid ?? 0,
       due_date: r.inhouse_details?.due_date ?? null,
       // The last delivery receipt; an order delivered before DRs existed (or an
@@ -291,7 +306,7 @@ export async function fetchReceivableDetail(
     const ext = isSale ? {} : (t[source === 'ethical_order' ? 'ethical_details' : 'inhouse_details'] ?? {})
     // An In-House order still being delivered is owed only what has gone out —
     // the same figure as its aging row and its ledger entries.
-    const stillDelivering = source === 'inhouse_order' && inhouseDeliveringStatuses.includes(t.status)
+    const stillDelivering = isStillDelivering(source, t.status)
 
     // Ethical bills what was ordered and a POS sale what was rung up (both
     // qty_stock_out); In-House bills what was delivered.

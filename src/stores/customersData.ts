@@ -7,6 +7,7 @@ import { useToast } from 'vue-toastification'
 import { useAuthUserStore } from '@/stores/authUser'
 import { fetchAllRows, fetchAllRowsForIds } from '@/stores/shared/paging'
 import { getErrorMessage } from '@/utils/helpers'
+import { useDiscountsDataStore } from '@/stores/discountsData'
 
 const toast = useToast()
 
@@ -642,16 +643,27 @@ export const useCustomersDataStore = defineStore('customersData', () => {
         : await supabase.from('discounts').update({ customer_id: intoId }).eq('customer_id', fromId)
       if (termsError) return { success: false, error: `Its terms could not be moved (${termsError.message}). Nothing was deleted — run the merge again to finish.` }
 
-      // Blank fields on the kept copy, filled from the other one.
+      // The cached terms on screen (Duplicates, order forms) follow the move.
+      await useDiscountsDataStore().refreshCustomerProfiles([intoId, fromId])
+
+      // Blank fields on the kept copy, filled from the other one. Each field is
+      // written only if it is STILL blank (null, or '' as read), so a value
+      // someone saved on the kept copy meanwhile is never overwritten. A failed
+      // fill stops the merge before the other copy — the only place those
+      // details live — is deleted; running it again finishes the job.
       const blank = (v: unknown) => v == null || (typeof v === 'string' && v.trim() === '')
-      const fill: Record<string, unknown> = {}
+      const filled: string[] = []
       for (const [key, value] of Object.entries(from as Record<string, unknown>)) {
         if (['id', 'name', 'created_at', 'updated_at'].includes(key)) continue
-        if (blank((into as Record<string, unknown>)[key]) && !blank(value)) fill[key] = value
-      }
-      if (Object.keys(fill).length) {
-        const { error: fillError } = await supabase.from('customers').update(fill).eq('id', intoId)
-        if (fillError) console.warn('mergeCustomer: blank fields not filled:', fillError.message)
+        const kept = (into as Record<string, unknown>)[key]
+        if (!blank(kept) || blank(value)) continue
+        let write = supabase.from('customers').update({ [key]: value }).eq('id', intoId)
+        write = kept == null ? write.is(key, null) : write.eq(key, kept as string)
+        const { data: wrote, error: fillError } = await write.select('id')
+        if (fillError) {
+          return { success: false, error: `Copying its ${key.replace(/_/g, ' ')} failed (${fillError.message}). Its orders were moved; the copy was not deleted — run the merge again to finish.` }
+        }
+        if (wrote?.length) filled.push(key)
       }
 
       // Only once nothing points at it.
@@ -667,7 +679,7 @@ export const useCustomersDataStore = defineStore('customersData', () => {
         created_by: user?.id ?? null, action: 'customer_merged', module: 'customers', transaction_id: null,
         description: `Merged customer #${fromId} ${from.name ?? ''} into #${intoId}: ${moved.transactions} order(s)/sale(s), `
           + `${moved.delivery_receipts} DR(s), ${moved.reserved_products} reservation(s) moved`
-          + `${Object.keys(fill).length ? `; filled ${Object.keys(fill).join(', ')}` : ''}`,
+          + `${filled.length ? `; filled ${filled.join(', ')}` : ''}`,
       })
       if (logError) console.warn('mergeCustomer: activity log insert failed:', logError.message)
 

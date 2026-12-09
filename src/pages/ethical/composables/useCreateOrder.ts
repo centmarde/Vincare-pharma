@@ -502,8 +502,13 @@ export function useCreateOrder(onCreated: () => void) {
     if (!outlets.value.length) await outletsStore.fetchOutlets()
     if (!locations.value.length) await sourcingStore.fetchLocations()
     // Restore a locally-autosaved new order, then fall back to defaults for
-    // anything blank. Never over a server draft being edited.
-    if (!draftOrder) draft.restore()
+    // anything blank. Never over a server draft being edited. A new order's
+    // invoice date starts at today as of THIS opening — the composable may
+    // have been created on an earlier day, and the autosave doesn't keep it.
+    if (!draftOrder) {
+      invoiceDate.value = today()
+      draft.restore()
+    }
     if (!outletId.value) outletId.value = outletOptions.value[0]?.value ?? null
     if (!lines.value.length) addLine()
     // A restored draft can arrive with lines already on it, so the panel has to

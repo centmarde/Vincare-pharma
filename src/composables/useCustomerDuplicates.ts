@@ -97,15 +97,27 @@ export function useCustomerDuplicates(department: 'inhouse' | 'ethical') {
     await load()
   }
 
+  /**
+   * Set from the click until the delete / merge has finished, so a second one
+   * can't start meanwhile: merging A into B and then A into C while the first
+   * was still running could split A's orders and receipts between B and C.
+   */
+  const busy = ref(false)
+
   async function remove(copy: DuplicateCopy) {
-    if (copy.blockedReason) return
-    if (!(await confirmAndDelete(copy.customer))) return
-    changed.value += 1
-    // Drop it here at once; a group left with one copy is no longer a duplicate.
-    groups.value = groups.value
-      .map((g) => ({ ...g, copies: g.copies.filter((c) => c.customer.id !== copy.customer.id) }))
-      .filter((g) => g.copies.length > 1)
-    if (page.value > pageCount.value) page.value = pageCount.value
+    if (copy.blockedReason || busy.value) return
+    busy.value = true
+    try {
+      if (!(await confirmAndDelete(copy.customer))) return
+      changed.value += 1
+      // Drop it here at once; a group left with one copy is no longer a duplicate.
+      groups.value = groups.value
+        .map((g) => ({ ...g, copies: g.copies.filter((c) => c.customer.id !== copy.customer.id) }))
+        .filter((g) => g.copies.length > 1)
+      if (page.value > pageCount.value) page.value = pageCount.value
+    } finally {
+      busy.value = false
+    }
   }
 
   /** The copies a copy can be merged into: the others in its group this page may touch. */
@@ -119,7 +131,16 @@ export function useCustomerDuplicates(department: 'inhouse' | 'ethical') {
    * to end up with one customer.
    */
   async function merge(copy: DuplicateCopy, keep: DuplicateCopy) {
-    if (!copy.inScope || !keep.inScope) return
+    if (!copy.inScope || !keep.inScope || busy.value) return
+    busy.value = true
+    try {
+      await runMerge(copy, keep)
+    } finally {
+      busy.value = false
+    }
+  }
+
+  async function runMerge(copy: DuplicateCopy, keep: DuplicateCopy) {
     const what = [
       copy.usage.documents ? `${copy.usage.documents} order/sale${copy.usage.documents === 1 ? '' : 's'}` : '',
       copy.usage.deliveryReceipts ? `${copy.usage.deliveryReceipts} delivery receipt${copy.usage.deliveryReceipts === 1 ? '' : 's'}` : '',
@@ -134,18 +155,17 @@ export function useCustomerDuplicates(department: 'inhouse' | 'ethical') {
     const ok = await confirmDialog(lines.join('\n'), { title: 'Merge customers', confirmText: 'Merge' })
     if (!ok) return
     const result = await store.mergeCustomer(copy.customer.id, keep.customer.id)
-    if (!result.success) {
-      toast.error(result.error ?? 'Could not merge the customers.', { timeout: 12000 })
-      return
-    }
-    toast.success(`#${copy.customer.id} merged into #${keep.customer.id}.`)
+    if (result.success) toast.success(`#${copy.customer.id} merged into #${keep.customer.id}.`)
+    else toast.error(result.error ?? 'Could not merge the customers.', { timeout: 12000 })
+    // Reloaded either way: a merge that stopped part-way may already have moved
+    // some orders, and the counts on screen (and the page's list) must show it.
     changed.value += 1
     await load()
     if (page.value > pageCount.value) page.value = pageCount.value
   }
 
   return {
-    open, loading, error, groups, search, page, pageCount, pagedGroups, extraCopies, changed,
+    open, loading, error, groups, search, page, pageCount, pagedGroups, extraCopies, changed, busy,
     openView, load, remove, mergeTargets, merge,
   }
 }

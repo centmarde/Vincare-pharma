@@ -37,6 +37,27 @@ export type CollectionKind = 'inhouse' | 'ethical' | 'pos'
 const memoKeys = ['payment_method', 'reference_no', 'remarks', 'cheque_bank', 'cheque_no', 'cheque_date']
 const chequeKeys = ['cheque_bank', 'cheque_no', 'cheque_date']
 
+/**
+ * Take `amount` off a cash account's balance without losing a concurrent
+ * change: the write only lands if the balance is still the one read, and is
+ * retried on a fresh read otherwise. Two voids on the same account used to
+ * both read one balance, and the second write erased the first.
+ */
+async function reduceCashBalance(accountId: number, amount: number): Promise<{ ok: boolean; error?: string }> {
+  for (let attempt = 0; attempt < 5; attempt++) {
+    const { data: account, error: readErr } = await supabase
+      .from('cash_accounts').select('balance').eq('id', accountId).maybeSingle()
+    if (readErr || !account) return { ok: false, error: readErr?.message ?? 'cash account not found' }
+    const current = account.balance
+    let write = supabase.from('cash_accounts').update({ balance: Number(current ?? 0) - amount }).eq('id', accountId)
+    write = current == null ? write.is('balance', null) : write.eq('balance', current)
+    const { data: written, error: writeErr } = await write.select('id')
+    if (writeErr) return { ok: false, error: writeErr.message }
+    if (written?.length) return { ok: true }
+  }
+  return { ok: false, error: 'the balance kept changing — try again' }
+}
+
 // Reverse the collection's GL entry, soft-void it, then roll the order back.
 export async function voidCollection(
   collectionId: number,
@@ -75,14 +96,8 @@ export async function voidCollection(
   // after a reference-number correction voided and re-recorded a cheque). A
   // credit settlement (credit memo, returned goods, discount) has no account.
   if (col.cash_account_id != null) {
-    const { data: account } = await supabase
-      .from('cash_accounts').select('balance').eq('id', col.cash_account_id).maybeSingle()
-    const { error: cashErr } = account
-      ? await supabase.from('cash_accounts')
-          .update({ balance: Number(account.balance ?? 0) - Number(col.amount ?? 0) })
-          .eq('id', col.cash_account_id)
-      : { error: { message: 'cash account not found' } }
-    if (cashErr) console.warn(`voidCollection: payment #${collectionId} voided, but its cash account balance was not reduced:`, cashErr.message)
+    const reduced = await reduceCashBalance(Number(col.cash_account_id), Number(col.amount ?? 0))
+    if (!reduced.ok) console.warn(`voidCollection: payment #${collectionId} voided, but its cash account balance was not reduced:`, reduced.error)
   }
 
   // A charged sale's balance is derived from its non-voided payments: the void

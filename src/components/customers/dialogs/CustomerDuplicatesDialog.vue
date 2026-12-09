@@ -19,7 +19,7 @@ const emit = defineEmits<{
 }>()
 
 const { mobile } = useDisplay()
-const { loading, error, groups, search, page, pageCount, pagedGroups, extraCopies, changed, openView, load, remove, mergeTargets, merge } =
+const { loading, error, groups, search, page, pageCount, pagedGroups, extraCopies, changed, busy, openView, load, remove, mergeTargets, merge } =
   useCustomerDuplicates(props.department)
 
 watch(() => props.modelValue, (isOpen) => { if (isOpen) void openView() }, { immediate: true })
@@ -116,9 +116,9 @@ const channelLabel = (department: string | null) =>
                 </td>
                 <td class="text-right text-no-wrap">
                   <div class="d-flex justify-end align-center ga-2">
-                    <v-menu v-if="copy.inScope && mergeTargets(group, copy).length">
+                    <v-menu v-if="copy.inScope && mergeTargets(group, copy).length" :disabled="busy">
                       <template #activator="{ props: menuProps }">
-                        <v-btn v-bind="menuProps" size="small" variant="tonal" class="text-none" prepend-icon="mdi-call-merge">
+                        <v-btn v-bind="menuProps" size="small" variant="tonal" class="text-none" prepend-icon="mdi-call-merge" :disabled="busy">
                           Merge into…
                         </v-btn>
                       </template>
@@ -140,11 +140,16 @@ const channelLabel = (department: string | null) =>
                       color="error"
                       class="text-none"
                       prepend-icon="mdi-delete-outline"
+                      :disabled="busy"
                       @click="remove(copy)"
                     >
                       Delete
                     </v-btn>
                     <span v-else-if="!copy.inScope" class="text-caption text-medium-emphasis">{{ copy.blockedReason }}</span>
+                    <!-- Has orders, and every other copy is in another channel. -->
+                    <span v-else-if="!mergeTargets(group, copy).length" class="text-caption text-medium-emphasis">
+                      Has orders — no other copy in this channel to merge into
+                    </span>
                   </div>
                 </td>
               </tr>

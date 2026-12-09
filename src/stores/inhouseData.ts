@@ -949,10 +949,15 @@ export const useInhouseDataStore = defineStore('inhouseData', () => {
     const drNo = drResponse.drNo!
 
     // Supabase can't compare two columns server-side, so check client-side.
-    const { data: allItems } = await supabase
+    // A failed read counts as still short: an empty list would read as "every
+    // line complete" and mark the order delivered before all goods had gone
+    // out. The order stays open; the next delivery or Re-check stock settles it.
+    const { data: allItems, error: allItemsError } = await supabase
       .from('transaction_items').select('qty_stock_out, actual_count_stock_out').eq('transaction_id', orderId)
-    const stillShort = ((allItems ?? []) as unknown as { qty_stock_out?: number; actual_count_stock_out?: number }[])
-      .some(i => (i.actual_count_stock_out ?? 0) < (i.qty_stock_out ?? 0))
+    if (allItemsError) console.warn('deliver: could not re-read the lines, so the order stays open:', allItemsError.message)
+    const stillShort = allItemsError != null || !allItems?.length
+      || (allItems as unknown as { qty_stock_out?: number; actual_count_stock_out?: number }[])
+        .some(i => (i.actual_count_stock_out ?? 0) < (i.qty_stock_out ?? 0))
 
     if (!stillShort) {
       // An order delivered while it was short never passed the re-check that

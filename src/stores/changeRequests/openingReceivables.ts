@@ -79,7 +79,15 @@ const settledSince = (rows: SettlementRow[]) => rows.filter((c) => !c.voided_at 
  * payment would count it twice (a ₱49.22 balance restated as the invoice, with
  * a ₱585 memo still applied, leaves −₱535.78).
  */
-function settledSinceMessage(rows: SettlementRow[], balance: number, action: 'void' | 'amounts'): string {
+function settledSinceMessage(
+  rows: SettlementRow[],
+  cur: Pick<OpeningReceivableRow, 'outstanding' | 'collectedSince'>,
+  action: 'void' | 'amounts',
+): string {
+  // The balance as of THESE rows, not as of the list read: a payment recorded
+  // in between is named below, so it must be counted in the balance too.
+  const settledNow = settledSince(rows).reduce((sum, c) => sum + Number(c.amount ?? 0), 0)
+  const balance = Math.max(0, Math.round((cur.outstanding - (settledNow - cur.collectedSince)) * 100) / 100)
   const items = settledSince(rows).map((c) => {
     const kind = c.payment_method === 'credit_memo' ? 'credit memo' : c.payment_method === 'return_credit' ? 'returned goods' : 'payment'
     return `${c.reference_no || kind} (${kind}, ${formatCurrency(Number(c.amount ?? 0))})`
@@ -106,7 +114,7 @@ export async function applyOpeningReceivableChange(request: ChangeRequestType, u
   if (request.request_type === 'void') {
     if (cur.collectedSince > 0.005) {
       const { data } = await fetchSettlementRows(cur.id)
-      return { success: false, error: settledSinceMessage((data ?? []) as SettlementRow[], cur.outstanding, 'void') }
+      return { success: false, error: settledSinceMessage((data ?? []) as SettlementRow[], cur, 'void') }
     }
     const res = await store.voidOpeningReceivable(cur.id, request.reason || 'Voided via change request')
     return res.success
@@ -223,7 +231,7 @@ async function correctAmountsInPlace(
   const collectedNow = settledSince(collectionRows)
     .reduce((sum, c) => sum + Number(c.amount ?? 0), 0)
   if (collectedNow > 0.005 || cur.collectedSince > 0.005) {
-    return { success: false, error: settledSinceMessage(collectionRows, cur.outstanding, 'amounts') }
+    return { success: false, error: settledSinceMessage(collectionRows, cur, 'amounts') }
   }
   if ('error' in entry) return { success: false, error: `Could not read its ledger entry (${entry.error}). Nothing was changed — try again.` }
   if (detailRes.error) return { success: false, error: 'Could not read what was paid on it. Nothing was changed — try again.' }

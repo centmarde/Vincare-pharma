@@ -213,7 +213,11 @@ export function useOrderDetail(order: () => InhouseOrderType | null, onChanged: 
   }
 
   // (Re)seed local inputs whenever the order changes.
-  watch(order, (o) => {
+  watch(order, (o, previous) => {
+    // The delivery date survives a refresh of the SAME order (Re-check stock
+    // reloads it): resetting it to today there would book a back-dated paper
+    // DR in the wrong month. A different order starts from today again.
+    if (o?.id !== previous?.id) deliveredOn.value = todayISO()
     rounds.value = []
     shortfall.value = []
     payments.value = []
@@ -229,7 +233,6 @@ export function useOrderDetail(order: () => InhouseOrderType | null, onChanged: 
     deliverQtys.value = {}
     editedQtys.clear()
     receivedBy.value = ''
-    deliveredOn.value = todayISO()
     issuedReceipt.value = null
     offerNote.value = ''
     payReference.value = ''
@@ -539,7 +542,11 @@ export function useOrderDetail(order: () => InhouseOrderType | null, onChanged: 
       issuedReceipt.value = await drStore.fetchDeliveryReceiptById(result.drId)
     }
     loading.value = false
-    if (result.success) onChanged()
+    if (result.success) {
+      // That date belonged to the DR just issued; the next one starts at today.
+      deliveredOn.value = todayISO()
+      onChanged()
+    }
   }
 
   const payInput = computed(() => ({
