@@ -227,6 +227,10 @@ export function useGeneralJournal() {
     const entry = entries.value.find((e) => e.id === entryId)
     if (entry) {
       const impact = await gl.describeReversalImpact(entry)
+      if (impact && 'lookupFailed' in impact) {
+        toast.error('Could not check the document this entry came from, so it was not reversed. Please try again.')
+        return
+      }
       if (impact) {
         toast.warning(
           `This entry came from ${impact.docNo}, which is still ${impact.status}. `

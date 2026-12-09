@@ -200,7 +200,10 @@ export async function computeCollectionStatements(
       ar: sumOf(allLines, arCode, 'debit') - sumOf(allLines, arCode, 'credit'),
       // An opening receivable is AR against Opening Balance Equity: no sale here.
       opening: allLines.some((l) => l.account_code === openingBalanceEquityCode),
-      lines: incomeLines(entries, chart),
+      // Only the entries taken out above (sales on AR). A receipt that booked
+      // cost alone (free goods, no AR line) stays in the statement as booked,
+      // so allocating its cost again here would count it twice.
+      lines: incomeLines(entries.filter(touchesAR), chart),
     })
   }
 

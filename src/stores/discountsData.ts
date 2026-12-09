@@ -448,12 +448,18 @@ export const useDiscountsDataStore = defineStore('discountsData', () => {
   async function refreshCustomerProfiles(customerIds: number[]) {
     if (!profilesLoaded.value) return
     const next = new Map(profilesByCustomer.value)
+    let stale = false
     for (const id of customerIds) {
-      const rows = await fetchForCustomer(id)
+      // This read's own error, not the shared one: a failed read returns no
+      // rows, and dropping the cached profile then would show real terms as
+      // unset. Keep what is cached and have the next list load read it all.
+      const { rows, error: readError } = await readCustomerRows(id)
+      if (readError) { stale = true; continue }
       if (rows.length) next.set(id, buildDiscountProfile(rows))
       else next.delete(id)
     }
     profilesByCustomer.value = next
+    if (stale) profilesLoaded.value = false
   }
 
   return {

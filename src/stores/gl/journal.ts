@@ -455,16 +455,24 @@ export async function reverseJournalEntry(
  * description gl_project_events gives it, the same way cash-account opening
  * entries (also 'manual', also carrying an id) are told apart.
  */
-export async function describeReversalImpact(entry: JournalEntry) {
+export type ReversalImpact =
+  | { docNo: string, status: string, transactionType: string }
+  // The source document could not be read. Not "nothing to warn about": the
+  // caller must stop, or a live document's entry is reversed unchecked and the
+  // projector never rebooks it (any entry for the reference blocks posting).
+  | { lookupFailed: true }
+
+export async function describeReversalImpact(entry: JournalEntry): Promise<ReversalImpact | null> {
   if (!entry.reference_id) return null
   if (entry.reference_type === 'closing') return null
 
   if (entry.reference_type === 'collection') {
-    const { data: collection } = await supabase
+    const { data: collection, error: collectionError } = await supabase
       .from('collections')
       .select('id, reference_no, voided_at')
       .eq('id', entry.reference_id)
       .maybeSingle()
+    if (collectionError) return { lookupFailed: true }
     if (!collection || collection.voided_at) return null
     return {
       docNo: collection.reference_no ?? `collection #${collection.id}`,
@@ -477,11 +485,12 @@ export async function describeReversalImpact(entry: JournalEntry) {
   // voided, so reversing its entry always leaves the goods delivered with
   // nothing in the ledger for them.
   if (entry.reference_type === 'delivery_receipt') {
-    const { data: receipt } = await supabase
+    const { data: receipt, error: receiptError } = await supabase
       .from('delivery_receipts')
       .select('id, dr_no')
       .eq('id', entry.reference_id)
       .maybeSingle()
+    if (receiptError) return { lookupFailed: true }
     if (!receipt) return null
     return { docNo: receipt.dr_no ?? `DR #${receipt.id}`, status: 'delivered', transactionType: 'delivery_receipt' }
   }
@@ -495,7 +504,8 @@ export async function describeReversalImpact(entry: JournalEntry) {
     .select('id, status, transaction_type, reference_no, expense_no, sale_no, remittance_no')
     .eq('id', entry.reference_id)
     .maybeSingle()
-  if (lookupError || !data) return null
+  if (lookupError) return { lookupFailed: true }
+  if (!data) return null
   if (data.status === 'voided' || data.status === 'cancelled') return null
 
   const docNo = data.reference_no ?? data.expense_no ?? data.sale_no ?? data.remittance_no

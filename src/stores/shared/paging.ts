@@ -25,10 +25,23 @@ type RangeableQuery<T> = {
  */
 export async function fetchAllRows<T = any>(build: () => RangeableQuery<T>): Promise<T[]> {
   const rows: T[] = []
+  // A row that starts matching between two pages (a PO received while a list
+  // loads becomes a stock_in under its old, low id) pushes the next page back
+  // by one, so the last row of the page before comes round again. Every caller
+  // pages on id, so a row seen once is skipped the second time; otherwise a
+  // total built from these rows counts it twice.
+  const seen = new Set<unknown>()
   for (let from = 0; ; from += pageSize) {
     const { data, error } = await build().range(from, from + pageSize - 1)
     if (error) throw error
-    rows.push(...(data ?? []))
+    for (const row of data ?? []) {
+      const id = (row as { id?: unknown } | null)?.id
+      if (id != null) {
+        if (seen.has(id)) continue
+        seen.add(id)
+      }
+      rows.push(row)
+    }
     if (!data || data.length < pageSize) break
   }
   return rows

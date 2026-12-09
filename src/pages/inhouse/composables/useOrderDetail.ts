@@ -551,7 +551,9 @@ export function useOrderDetail(order: () => InhouseOrderType | null, onChanged: 
     loading.value = false
     if (result.success) {
       // That date belonged to the DR just issued; the next one starts at today.
-      deliveredOn.value = todayISO()
+      // Only while that order is still the one open: if staff moved to another
+      // order during the save, the date on screen is theirs, not this DR's.
+      if (order()?.id === o.id) deliveredOn.value = todayISO()
       onChanged()
     }
   }

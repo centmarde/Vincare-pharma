@@ -79,15 +79,10 @@ const settledSince = (rows: SettlementRow[]) => rows.filter((c) => !c.voided_at 
  * payment would count it twice (a ₱49.22 balance restated as the invoice, with
  * a ₱585 memo still applied, leaves −₱535.78).
  */
-function settledSinceMessage(
-  rows: SettlementRow[],
-  cur: Pick<OpeningReceivableRow, 'outstanding' | 'collectedSince'>,
-  action: 'void' | 'amounts',
-): string {
-  // The balance as of THESE rows, not as of the list read: a payment recorded
-  // in between is named below, so it must be counted in the balance too.
+function settledSinceMessage(rows: SettlementRow[], action: 'void' | 'amounts'): string {
+  // Only figures from THESE rows. A balance worked out against the list read
+  // mixes two moments: a payment landing between the reads made it wrong.
   const settledNow = settledSince(rows).reduce((sum, c) => sum + Number(c.amount ?? 0), 0)
-  const balance = Math.max(0, Math.round((cur.outstanding - (settledNow - cur.collectedSince)) * 100) / 100)
   const items = settledSince(rows).map((c) => {
     const kind = c.payment_method === 'credit_memo' ? 'credit memo' : c.payment_method === 'return_credit' ? 'returned goods' : 'payment'
     return `${c.reference_no || kind} (${kind}, ${formatCurrency(Number(c.amount ?? 0))})`
@@ -95,8 +90,11 @@ function settledSinceMessage(
   const what = items.length ? items.join(', ') : 'A payment or credit'
   const blocked = action === 'void' ? 'it cannot be voided' : 'its opening amounts cannot be changed'
   return `${what} ${items.length > 1 ? 'have' : 'has'} been applied to this receivable since cutover, so ${blocked} — `
-    + `the balance today is ${formatCurrency(balance)}. If that is wrong, void ${items.length > 1 ? 'those' : 'it'} first, then file the change again.`
+    + `${formatCurrency(Math.round(settledNow * 100) / 100)} in all. If that is wrong, void ${items.length > 1 ? 'those' : 'it'} first, then file the change again.`
 }
+
+const settlementReadFailed = 'Payments or credits have been applied to this receivable since cutover, so this change cannot go through, '
+  + 'and they could not be listed just now. Try again in a moment to see which ones.'
 
 async function fetchSettlementRows(orderId: number) {
   return supabase.from('collections')
@@ -113,8 +111,10 @@ export async function applyOpeningReceivableChange(request: ChangeRequestType, u
 
   if (request.request_type === 'void') {
     if (cur.collectedSince > 0.005) {
-      const { data } = await fetchSettlementRows(cur.id)
-      return { success: false, error: settledSinceMessage((data ?? []) as SettlementRow[], cur, 'void') }
+      const { data, error: settlementError } = await fetchSettlementRows(cur.id)
+      // Unread is not "nothing applied": refuse without naming what was.
+      if (settlementError) return { success: false, error: settlementReadFailed }
+      return { success: false, error: settledSinceMessage((data ?? []) as SettlementRow[], 'void') }
     }
     const res = await store.voidOpeningReceivable(cur.id, request.reason || 'Voided via change request')
     return res.success
@@ -231,7 +231,7 @@ async function correctAmountsInPlace(
   const collectedNow = settledSince(collectionRows)
     .reduce((sum, c) => sum + Number(c.amount ?? 0), 0)
   if (collectedNow > 0.005 || cur.collectedSince > 0.005) {
-    return { success: false, error: settledSinceMessage(collectionRows, cur, 'amounts') }
+    return { success: false, error: settledSinceMessage(collectionRows, 'amounts') }
   }
   if ('error' in entry) return { success: false, error: `Could not read its ledger entry (${entry.error}). Nothing was changed — try again.` }
   if (detailRes.error) return { success: false, error: 'Could not read what was paid on it. Nothing was changed — try again.' }

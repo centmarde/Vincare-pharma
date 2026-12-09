@@ -346,7 +346,10 @@ export function useCreateOrder(onCreated: () => void) {
     if (!outletId.value) { toast.warning('Select a branch.'); return false }
     if (!validLines.value.length) { toast.warning('Add at least one product with quantity.'); return false }
     if (!invoiceDate.value) { toast.warning('Enter the invoice date.'); return false }
-    if (invoiceDateError.value) { toast.warning(invoiceDateError.value); return false }
+    // Checked against the clock now, not the cached computed: a form left open
+    // past midnight would otherwise judge the date against yesterday.
+    const dateProblem = documentDateProblem(invoiceDate.value, 'invoice date')
+    if (dateProblem) { toast.warning(dateProblem); return false }
     // Below cost is allowed (a marketing call) and ₱0 is a free giveaway, but a
     // negative price is a typo — other lines could hide it in the total.
     const negative = validLines.value.find(l => !(Number(l.unit_price) >= 0))
@@ -369,8 +372,9 @@ export function useCreateOrder(onCreated: () => void) {
       termsDays: termsDays.value || undefined,
       remarks: remarks.value || undefined,
       // Only an earlier day is kept on the draft; today means "dated the day
-      // it is invoiced", as before.
-      invoiceDate: invoiceBackdated.value ? invoiceDate.value : undefined,
+      // it is invoiced", as before. Compared with today as of THIS save: open
+      // the form on the 30th and save on the 1st, and the 30th is now earlier.
+      invoiceDate: invoiceDate.value && invoiceDate.value !== today() ? invoiceDate.value : undefined,
       lines: validLines.value.map(l => ({
         product_id: l.product_id!,
         quantity: l.quantity,

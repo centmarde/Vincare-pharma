@@ -605,8 +605,9 @@ export const useCustomersDataStore = defineStore('customersData', () => {
    * the customer — only which customer record the orders are filed under.
    *
    * The kept copy keeps its own name, address, contact and terms; a field it
-   * has blank is filled from the other copy. Terms rows move over only when
-   * the kept copy has none (two sets would price orders twice over).
+   * has blank is filled from the other copy. Terms (rows and the older pricing
+   * columns, as one set) move over only when the kept copy has none in either
+   * form (two sets would price orders twice over).
    *
    * Not atomic (JS-over-RPC convention), but ordered so a failure part-way is
    * harmless and a retry finishes it: references move first (each move leaves
@@ -615,6 +616,9 @@ export const useCustomersDataStore = defineStore('customersData', () => {
    */
   async function mergeCustomer(fromId: number, intoId: number): Promise<{ success: boolean; moved?: Record<string, number>; error?: string }> {
     if (fromId === intoId) return { success: false, error: 'Pick a different copy to keep.' }
+    const blank = (v: unknown) => v == null || (typeof v === 'string' && v.trim() === '')
+    // The customer columns orders fall back to when a customer has no terms rows.
+    const pricingColumns = ['markup_percent', 'discount_rate', 'rebate_rate', 'rebate_ratio_distribution']
     loading.value = true
     clearError()
     try {
@@ -638,7 +642,12 @@ export const useCustomersDataStore = defineStore('customersData', () => {
       const { data: keptTerms, error: termsReadError } = await supabase
         .from('discounts').select('id').eq('customer_id', intoId).limit(1)
       if (termsReadError) throw termsReadError
-      const { error: termsError } = keptTerms?.length
+      // The kept copy HAS terms if it has rows OR any of the older single-value
+      // columns: with no rows, orders price from those columns, so a kept 10%
+      // markup held only there must not be replaced by the other copy's 30%.
+      const keptHasTerms = !!keptTerms?.length
+        || pricingColumns.some((key) => !blank((into as Record<string, unknown>)[key]))
+      const { error: termsError } = keptHasTerms
         ? await supabase.from('discounts').delete().eq('customer_id', fromId)
         : await supabase.from('discounts').update({ customer_id: intoId }).eq('customer_id', fromId)
       if (termsError) return { success: false, error: `Its terms could not be moved (${termsError.message}). Nothing was deleted — run the merge again to finish.` }
@@ -651,10 +660,14 @@ export const useCustomersDataStore = defineStore('customersData', () => {
       // someone saved on the kept copy meanwhile is never overwritten. A failed
       // fill stops the merge before the other copy — the only place those
       // details live — is deleted; running it again finishes the job.
-      const blank = (v: unknown) => v == null || (typeof v === 'string' && v.trim() === '')
       const filled: string[] = []
       for (const [key, value] of Object.entries(from as Record<string, unknown>)) {
         if (['id', 'name', 'created_at', 'updated_at'].includes(key)) continue
+        // Pricing travels as one set with the terms rows above: when the kept
+        // copy keeps its own terms, none of the other copy's pricing columns
+        // may leak in (a copied markup would reprice its orders while the terms
+        // editor still showed none).
+        if (keptHasTerms && pricingColumns.includes(key)) continue
         const kept = (into as Record<string, unknown>)[key]
         if (!blank(kept) || blank(value)) continue
         let write = supabase.from('customers').update({ [key]: value }).eq('id', intoId)
