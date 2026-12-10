@@ -615,6 +615,41 @@ export const useInhouseDataStore = defineStore('inhouseData', () => {
     return { success: true }
   }
 
+  // Has every unit on the order gone out on a SAVED delivery receipt? The
+  // delivered count on a line is only a claim while a delivery is being
+  // recorded: deliver() stamps it first, then moves stock, then saves the DR,
+  // and puts the count back if the DR fails. Closing the order on the counts
+  // alone let a Re-check (or a second delivery running at the same time) mark
+  // it delivered from a delivery that then failed — opening payment for goods
+  // that never left. A receipt's lines are written in one insert and never
+  // undone, so they are the committed record. Counted per product: older
+  // receipts carry no order line id, and the totals per product are the same
+  // either way. Both the claims and the receipts must cover the order; a
+  // failed read counts as not complete (the order stays open, nothing lost).
+  async function deliveryComplete(orderId: number): Promise<boolean> {
+    const [{ data: lines, error: linesError }, { data: receipts, error: receiptsError }] = await Promise.all([
+      supabase.from('transaction_items')
+        .select('product_id, qty_stock_out, actual_count_stock_out').eq('transaction_id', orderId),
+      supabase.from('delivery_receipts')
+        .select('delivery_receipt_items(product_id, qty)').eq('order_id', orderId),
+    ])
+    if (linesError || receiptsError) {
+      console.warn('deliveryComplete: could not read the order or its receipts:', (linesError ?? receiptsError)!.message)
+      return false
+    }
+    const orderLines = (lines ?? []) as { product_id: number | null; qty_stock_out: number | null; actual_count_stock_out: number | null }[]
+    if (!orderLines.length) return false
+    if (orderLines.some((l) => (l.actual_count_stock_out ?? 0) < (l.qty_stock_out ?? 0))) return false
+
+    const needed = new Map<number | null, number>()
+    for (const l of orderLines) needed.set(l.product_id, (needed.get(l.product_id) ?? 0) + (l.qty_stock_out ?? 0))
+    const receipted = new Map<number | null, number>()
+    for (const r of (receipts ?? []) as { delivery_receipt_items: { product_id: number | null; qty: number | null }[] | null }[]) {
+      for (const i of r.delivery_receipt_items ?? []) receipted.set(i.product_id, (receipted.get(i.product_id) ?? 0) + (i.qty ?? 0))
+    }
+    return [...needed].every(([productId, qty]) => (receipted.get(productId) ?? 0) >= qty)
+  }
+
   // Read-only warehouse stock check for display — NO status flip, NO po_no
   // minting. Used when a detail view merely OPENS an awaiting_stock order, so
   // simply looking at an order never advances it or mints a document number.
@@ -650,16 +685,12 @@ export const useInhouseDataStore = defineStore('inhouseData', () => {
       .maybeSingle()
     if (fetchError || !order) { handleError(fetchError, 'Failed to recheck stock'); return [] }
 
-    // Every line already delivered: the order is complete, not short. deliver()
-    // leaves an order open when it can't re-read the lines after the last DR;
+    // Every unit already on a saved receipt: the order is complete, not short.
+    // deliver() leaves an order open when it can't re-read after the last DR;
     // without this the order would sit at ready/awaiting_stock with nothing
-    // left to deliver. Closed the same way deliver() closes it.
-    const { data: lines, error: linesError } = await supabase
-      .from('transaction_items').select('qty_stock_out, actual_count_stock_out').eq('transaction_id', orderId)
-    const allDelivered = !linesError && !!lines?.length
-      && (lines as { qty_stock_out: number | null; actual_count_stock_out: number | null }[])
-        .every((l) => (l.actual_count_stock_out ?? 0) >= (l.qty_stock_out ?? 0))
-    if (allDelivered) {
+    // left to deliver. Judged on saved receipts, never on a delivery still
+    // being recorded (see deliveryComplete). Closed the way deliver() closes it.
+    if (await deliveryComplete(orderId)) {
       const finalPo = !order.po_no ? await generateDocNumber('PO', getLatestReferenceNo) : undefined
       await supabase
         .from('transactions')
@@ -969,18 +1000,11 @@ export const useInhouseDataStore = defineStore('inhouseData', () => {
     }
     const drNo = drResponse.drNo!
 
-    // Supabase can't compare two columns server-side, so check client-side.
-    // A failed read counts as still short: an empty list would read as "every
-    // line complete" and mark the order delivered before all goods had gone
-    // out. The order stays open; the next delivery or Re-check stock settles it.
-    const { data: allItems, error: allItemsError } = await supabase
-      .from('transaction_items').select('qty_stock_out, actual_count_stock_out').eq('transaction_id', orderId)
-    if (allItemsError) console.warn('deliver: could not re-read the lines, so the order stays open:', allItemsError.message)
-    const stillShort = allItemsError != null || !allItems?.length
-      || (allItems as unknown as { qty_stock_out?: number; actual_count_stock_out?: number }[])
-        .some(i => (i.actual_count_stock_out ?? 0) < (i.qty_stock_out ?? 0))
-
-    if (!stillShort) {
+    // Complete only on saved receipts: another delivery on this order may have
+    // claimed the remaining lines and still fail. A failed read counts as
+    // still short — the order stays open; the next delivery or Re-check stock
+    // settles it.
+    if (await deliveryComplete(orderId)) {
       // An order delivered while it was short never passed the re-check that
       // mints its company PO, so it gets one now — written only where the PO
       // is still empty, so one a re-check minted meanwhile is never replaced.

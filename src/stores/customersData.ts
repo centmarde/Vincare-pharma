@@ -606,8 +606,9 @@ export const useCustomersDataStore = defineStore('customersData', () => {
    *
    * The kept copy keeps its own name, address, contact and terms; a field it
    * has blank is filled from the other copy. Terms (rows and the older pricing
-   * columns, as one set) move over only when the kept copy has none in either
-   * form (two sets would price orders twice over).
+   * columns, as one set) move over only when the kept copy has none of its own
+   * in either form (two sets would price orders twice over); the columns are
+   * written in one update before the rows move, so a retry never sees half a set.
    *
    * Not atomic (JS-over-RPC convention), but ordered so a failure part-way is
    * harmless and a retry finishes it: references move first (each move leaves
@@ -639,14 +640,41 @@ export const useCustomersDataStore = defineStore('customersData', () => {
         moved[table] = data?.length ?? 0
       }
 
+      // Terms are ONE set: the discounts rows plus the older pricing columns
+      // (orders price from those columns when a customer has no rows). The
+      // kept copy keeps its own set if it has one; otherwise the other copy's
+      // whole set moves over. Columns are written first, all in ONE update, and
+      // the rows move after — so a run that fails part-way leaves either none
+      // of the set copied or all of its columns, never half (a half-copied set
+      // used to read as the kept copy's own terms on the retry, which then
+      // skipped the rest and deleted the copy holding it).
+      const fromRow = from as Record<string, unknown>
+      const intoRow = into as Record<string, unknown>
+      const sameValue = (a: unknown, b: unknown) => (blank(a) ? blank(b) : !blank(b) && String(a) === String(b))
+      // Pricing columns that are blank, or exactly the other copy's set, are not
+      // the kept copy's own: a set matching in full is what an earlier run wrote.
+      const keptOwnColumns = pricingColumns.some((key) => !blank(intoRow[key]))
+        && !pricingColumns.every((key) => sameValue(intoRow[key], fromRow[key]))
       const { data: keptTerms, error: termsReadError } = await supabase
         .from('discounts').select('id').eq('customer_id', intoId).limit(1)
       if (termsReadError) throw termsReadError
-      // The kept copy HAS terms if it has rows OR any of the older single-value
-      // columns: with no rows, orders price from those columns, so a kept 10%
-      // markup held only there must not be replaced by the other copy's 30%.
-      const keptHasTerms = !!keptTerms?.length
-        || pricingColumns.some((key) => !blank((into as Record<string, unknown>)[key]))
+      // Rows on the kept copy are its own, or ones an earlier run moved — that
+      // run had already written the columns, so either way nothing is left to copy.
+      const keptHasTerms = !!keptTerms?.length || keptOwnColumns
+
+      if (!keptHasTerms && !pricingColumns.every((key) => sameValue(intoRow[key], fromRow[key]))) {
+        const pricing = Object.fromEntries(pricingColumns.filter((key) => !blank(fromRow[key])).map((key) => [key, fromRow[key]]))
+        // Only if the kept copy's pricing is still what was read: terms someone
+        // saved on it meanwhile are never overwritten.
+        let write = supabase.from('customers').update(pricing).eq('id', intoId)
+        for (const key of pricingColumns) {
+          write = intoRow[key] == null ? write.is(key, null) : write.eq(key, intoRow[key] as string)
+        }
+        const { data: wrote, error: pricingError } = await write.select('id')
+        if (pricingError) return { success: false, error: `Copying its pricing failed (${pricingError.message}). Its orders were moved; the copy was not deleted — run the merge again to finish.` }
+        if (!wrote?.length) return { success: false, error: 'The kept copy\'s terms changed while merging. Nothing was deleted — check its terms and run the merge again.' }
+      }
+
       const { error: termsError } = keptHasTerms
         ? await supabase.from('discounts').delete().eq('customer_id', fromId)
         : await supabase.from('discounts').update({ customer_id: intoId }).eq('customer_id', fromId)
@@ -663,11 +691,10 @@ export const useCustomersDataStore = defineStore('customersData', () => {
       const filled: string[] = []
       for (const [key, value] of Object.entries(from as Record<string, unknown>)) {
         if (['id', 'name', 'created_at', 'updated_at'].includes(key)) continue
-        // Pricing travels as one set with the terms rows above: when the kept
-        // copy keeps its own terms, none of the other copy's pricing columns
-        // may leak in (a copied markup would reprice its orders while the terms
-        // editor still showed none).
-        if (keptHasTerms && pricingColumns.includes(key)) continue
+        // Pricing was settled above as one set with the terms rows: when the
+        // kept copy keeps its own terms, none of the other copy's pricing may
+        // leak in one column at a time.
+        if (pricingColumns.includes(key)) continue
         const kept = (into as Record<string, unknown>)[key]
         if (!blank(kept) || blank(value)) continue
         let write = supabase.from('customers').update({ [key]: value }).eq('id', intoId)
