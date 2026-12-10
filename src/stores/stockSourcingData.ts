@@ -279,11 +279,16 @@ export const useStockSourcingStore = defineStore('stockSourcing', () => {
   /**
    * Remove `qty` from a location. Returns false on failure so the caller can
    * report it rather than assume the stock moved.
+   *
+   * `allowExpired` is for stock going BACK to the main warehouse (a branch
+   * returning expired goods for disposal) — the one movement where expired
+   * stock is the point, not a mistake. Nothing that sells passes it.
    */
   async function drawStock(
     locationId: StockLocationId,
     productId: number,
     qty: number,
+    options: { allowExpired?: boolean } = {},
   ): Promise<boolean> {
     if (qty <= 0) return true
     // The plan already refuses expired lines; this is the backstop at the point
@@ -292,8 +297,10 @@ export const useStockSourcingStore = defineStore('stockSourcing', () => {
     // to be cached -- an empty set from a call that never fetched would make
     // this guard silently pass everything, which is the opposite of a backstop.
     // Cheap in the per-line loop: ensure* is a no-op inside its TTL.
-    if (!(await productsStore.ensureExpiredProductIds())) return false
-    if (productsStore.expiredProductIds.has(productId)) return false
+    if (!options.allowExpired) {
+      if (!(await productsStore.ensureExpiredProductIds())) return false
+      if (productsStore.expiredProductIds.has(productId)) return false
+    }
     clearError()
     try {
       if (locationId == null) {

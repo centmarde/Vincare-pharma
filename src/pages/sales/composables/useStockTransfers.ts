@@ -7,7 +7,7 @@ import type { WarehouseType } from '@/stores/warehouseData'
 
 export const headers = [
   { title: 'TRANSFER #', key: 'transfer_no', sortable: true,  align: 'center' as const },
-  { title: 'WAREHOUSE',  key: 'warehouse',   sortable: false, align: 'center' as const },
+  { title: 'FROM → TO',  key: 'route',       sortable: false, align: 'center' as const },
   { title: 'REQUESTED',  key: 'created_at',  sortable: true,  align: 'center' as const },
   { title: 'STATUS',     key: 'status',      sortable: true,  align: 'center' as const },
   { title: 'ACTIONS',    key: 'actions',     sortable: false, align: 'center' as const },
@@ -57,7 +57,9 @@ export function useStockTransfers(options: { hideDrafts?: () => boolean } = {}) 
     return transfers.value.filter(t => {
       if (t.status === 'draft' && options.hideDrafts?.()) return false
       if (filterStatus.value && t.status !== filterStatus.value) return false
-      if (filterWarehouseId.value && t.warehouse_id !== filterWarehouseId.value) return false
+      // A branch's transfers both ways: what it receives and what it sends.
+      if (filterWarehouseId.value && t.warehouse_id !== filterWarehouseId.value
+        && t.source_warehouse_id !== filterWarehouseId.value) return false
       if (search.value.trim()) {
         const s = search.value.trim().toLowerCase()
         if (!t.transfer_no?.toLowerCase().includes(s)) return false

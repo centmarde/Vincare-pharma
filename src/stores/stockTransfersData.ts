@@ -11,6 +11,8 @@ import type { IssueRow } from '@/composables/useIssueList'
 import type { ProductType } from '@/stores/productsData'
 import { useProductsDataStore } from '@/stores/productsData'
 import type { WarehouseType } from '@/stores/warehouseData'
+import { mainWarehouseName, useStockSourcingStore } from '@/stores/stockSourcingData'
+import type { StockLocationId } from '@/stores/stockSourcingData'
 
 const toast = useToast()
 // Lists of products (short, unpriced, to fix by hand) go to the issue dialog;
@@ -21,12 +23,22 @@ const issues = useIssueList()
 // lines in `transaction_items` (qty = requested_qty, received_qty = received).
 // These view-model types are mapped from the hub so the transfer UI is unchanged.
 //
-// A transfer moves stock MAIN WAREHOUSE -> BRANCH WAREHOUSE:
-//   source       products.current_stock            (main; unchanged, and read by
-//                                                   18 other files -- do not move)
-//   destination  warehouse_products.total_qty      (the branch, transactions.warehouse_id)
-// The source is implicit because a transfer is always FROM main, so only the
-// destination needs recording. Replaces the old outlets/outlet_stock pair.
+// A transfer moves stock between any two locations:
+//   main → branch     (the original, and still the common case)
+//   branch → branch
+//   branch → main     (returns — unsold, short-dated or expired stock)
+// Where it is held (stockSourcingData.ts is the single resolver for this):
+//   main      products.current_stock         (no `warehouses` row)
+//   a branch  warehouse_products.total_qty   (keyed by warehouse_id)
+// Recorded on the transaction:
+//   source_warehouse_id  the source; null = main (every transfer made before
+//                        sources were recorded, so they all still read right)
+//   warehouse_id         the destination; null on a transfer FROM a branch =
+//                        main (main → main is not a transfer, so it can't mean
+//                        anything else). Null with a main source = a draft whose
+//                        destination is not picked yet.
+// Transfers do not touch the ledger: inventory is one account (1040) wherever
+// in the company it sits. Replaces the old outlets/outlet_stock pair.
 
 export type StockTransferItemType = {
   id: number
@@ -40,8 +52,15 @@ export type StockTransferType = {
   id: number
   created_at: string
   transfer_no: string | null
+  /** Destination branch; null on a transfer from a branch = the main warehouse. */
   warehouse_id: number | null
   warehouse?: WarehouseType | null
+  /** Source branch; null = the main warehouse. */
+  source_warehouse_id: number | null
+  source_warehouse?: WarehouseType | null
+  /** Display names. `to_name` is null only on a draft with no destination picked yet. */
+  from_name: string
+  to_name: string | null
   status: string | null
   remarks: string | null
   requested_by: string | null
@@ -81,7 +100,28 @@ export type StockTransferLineInput = {
   requested_qty: number
 }
 
+/** Where a transfer moves stock from and to. null = the main warehouse. */
+export type TransferRoute = { sourceId: StockLocationId; destinationId: StockLocationId }
+
+/**
+ * Where a transfer's stock goes: a branch id, null for the main warehouse, or
+ * undefined when a draft has no destination picked yet. Main → main is not a
+ * transfer, so a missing destination on one FROM a branch can only mean main.
+ */
+export function transferDestination(
+  t: { source_warehouse_id: number | null; warehouse_id: number | null },
+): StockLocationId | undefined {
+  if (t.warehouse_id != null) return t.warehouse_id
+  return t.source_warehouse_id != null ? null : undefined
+}
+
+/** The two columns that record a route. */
+function routeColumns(route: { sourceId: StockLocationId; destinationId: StockLocationId | undefined }) {
+  return { source_warehouse_id: route.sourceId, warehouse_id: route.destinationId ?? null }
+}
+
 type FetchTransfersOptions = {
+  /** Transfers into OR out of this branch. */
   warehouseId?: number
   status?: string
   orderBy?: 'created_at' | 'status'
@@ -92,7 +132,30 @@ type FetchTransfersOptions = {
 // merged back in). A transfer is outbound from the warehouse, so the requested
 // quantity is qty_stock_out and the actually-received count is
 // actual_count_stock_out (the "actual quantity that moved out").
-const SELECT_TRANSFER = '*, transaction_items!transaction_items_transaction_id_fkey(id, product_id, qty_stock_out, actual_count_stock_out, product:product_id(*)), warehouse:warehouse_id(*)'
+const SELECT_TRANSFER = '*, transaction_items!transaction_items_transaction_id_fkey(id, product_id, qty_stock_out, actual_count_stock_out, product:product_id(*)), warehouse:warehouse_id(*), source_warehouse:source_warehouse_id(*)'
+
+/**
+ * Why a route can't be used, or null when it can: the same place at both ends
+ * (main → main included), or a branch that has been removed since it was picked.
+ */
+async function routeProblem(route: TransferRoute): Promise<string | null> {
+  if (route.sourceId === route.destinationId) {
+    return route.sourceId == null ? 'Pick the branch to send to.' : 'The source and destination are the same warehouse.'
+  }
+  const ids = [route.sourceId, route.destinationId].filter((id): id is number => id != null)
+  // No is_active filter: `warehouses` has no such column (schema finalised).
+  const { data, error } = await supabase.from('warehouses').select('id').in('id', ids)
+  if (error) return 'Could not check the warehouses. Try again.'
+  const found = new Set((data ?? []).map((w) => w.id as number))
+  if (route.sourceId != null && !found.has(route.sourceId)) return 'The source warehouse no longer exists. Pick another one.'
+  if (route.destinationId != null && !found.has(route.destinationId)) return 'The destination warehouse no longer exists. Pick another one.'
+  return null
+}
+
+function locationName(id: StockLocationId, warehouse: { name?: string | null } | null | undefined): string {
+  if (id == null) return mainWarehouseName
+  return warehouse?.name || `Warehouse #${id}`
+}
 
 /**
  * Products that cannot be transferred because they carry no selling price.
@@ -163,12 +226,17 @@ async function clearStaleLineChange(transferId: number, updatedAt: string | null
 }
 
 function mapRowToTransfer(row: any): StockTransferType {
+  const destination = transferDestination({ source_warehouse_id: row.source_warehouse_id ?? null, warehouse_id: row.warehouse_id ?? null })
   return {
     id:           row.id,
     created_at:   row.created_at,
     transfer_no:  row.transfer_no,
     warehouse_id: row.warehouse_id,
     warehouse:    row.warehouse,
+    source_warehouse_id: row.source_warehouse_id ?? null,
+    source_warehouse:    row.source_warehouse ?? null,
+    from_name:    locationName(row.source_warehouse_id ?? null, row.source_warehouse),
+    to_name:      destination === undefined ? null : locationName(destination, row.warehouse),
     // A swap's momentary lock is still a pending transfer to everyone looking.
     status:       row.status === lineChangeStatus ? 'pending_approval' : row.status,
     remarks:      row.remarks,
@@ -199,6 +267,7 @@ function invalidLines(items: { product_id: number | null; requested_qty: number 
 export const useStockTransfersDataStore = defineStore('stockTransfersData', () => {
   const authStore = useAuthUserStore()
   const productsStore = useProductsDataStore()
+  const sourcing = useStockSourcingStore()
 
   const transfers: Ref<StockTransferType[]> = ref([])
   const currentTransfer: Ref<StockTransferType | undefined> = ref(undefined)
@@ -248,7 +317,7 @@ export const useStockTransfersDataStore = defineStore('stockTransfersData', () =
     try {
       const { warehouseId, status, orderBy = 'created_at', ascending = false } = options
       let q = supabase.from('transactions').select(SELECT_TRANSFER).eq('transaction_type', 'stock_transfer')
-      if (warehouseId) q = q.eq('warehouse_id', warehouseId)
+      if (warehouseId) q = q.or(`warehouse_id.eq.${warehouseId},source_warehouse_id.eq.${warehouseId}`)
       if (status) q = q.eq('status', status)
       q = q.order(orderBy, { ascending })
 
@@ -270,7 +339,7 @@ export const useStockTransfersDataStore = defineStore('stockTransfersData', () =
   // read-max-and-increment without a server-side lock, so a rare concurrent
   // collision is possible (accepted trade-off, JS-over-RPC convention).
   const createTransferRequest = async (
-    warehouseId: number,
+    route: TransferRoute,
     items: StockTransferLineInput[],
     remarks?: string,
   ) => {
@@ -289,28 +358,31 @@ export const useStockTransfersDataStore = defineStore('stockTransfersData', () =
       return { success: false }
     }
 
-    // No is_active filter: `warehouses` has no such column (schema finalised).
-    const { data: warehouse, error: warehouseError } = await supabase
-      .from('warehouses')
-      .select('id')
-      .eq('id', warehouseId)
-      .maybeSingle()
-    if (warehouseError || !warehouse) {
+    if (invalidLines(items)) {
+      toast.warning('Every line needs a product and a quantity greater than 0.')
       loading.value = false
-      toast.error('Destination warehouse not found.')
+      return { success: false }
+    }
+    const badRoute = await routeProblem(route)
+    if (badRoute) {
+      loading.value = false
+      toast.error(badRoute)
       return { success: false }
     }
 
-    const priceCheck = await findUnpricedProducts(items.map(i => i.product_id))
-    if (priceCheck.failed) {
-      toast.error('Could not verify selling prices. Try again before requesting this transfer.')
-      loading.value = false
-      return { success: false }
-    }
-    if (priceCheck.rows.length) {
-      reportUnpriced(priceCheck.rows)
-      loading.value = false
-      return { success: false }
+    // Only a branch sells what it receives; stock going back to main needs no price.
+    if (route.destinationId != null) {
+      const priceCheck = await findUnpricedProducts(items.map(i => i.product_id))
+      if (priceCheck.failed) {
+        toast.error('Could not verify selling prices. Try again before requesting this transfer.')
+        loading.value = false
+        return { success: false }
+      }
+      if (priceCheck.rows.length) {
+        reportUnpriced(priceCheck.rows)
+        loading.value = false
+        return { success: false }
+      }
     }
 
     const year = new Date().getFullYear().toString()
@@ -322,7 +394,7 @@ export const useStockTransfersDataStore = defineStore('stockTransfersData', () =
           transfer_no: docNo,
           transaction_type: 'stock_transfer',
           status: 'pending_approval',
-          warehouse_id: warehouseId,
+          ...routeColumns(route),
           remarks: remarks || null,
           created_by: user.id,
         })
@@ -375,9 +447,19 @@ export const useStockTransfersDataStore = defineStore('stockTransfersData', () =
   // 'completed'. Every write below is guarded on status = 'draft', so a draft
   // submitted or deleted in another tab cannot be overwritten from this one.
 
-  /** Create a draft, or replace an existing draft's warehouse, remarks and lines. */
+  /**
+   * Create a draft, or replace an existing draft's route, remarks and lines.
+   * `destinationId` undefined = not picked yet (only possible from main: from a
+   * branch, a blank destination is stored as main — see transferDestination).
+   */
   async function saveTransferDraft(
-    payload: { draftId?: number | null; warehouseId: number | null; items: StockTransferLineInput[]; remarks?: string },
+    payload: {
+      draftId?: number | null
+      sourceId: StockLocationId
+      destinationId: StockLocationId | undefined
+      items: StockTransferLineInput[]
+      remarks?: string
+    },
     options: { silent?: boolean } = {},
   ): Promise<{ success: boolean; draftId?: number }> {
     clearError()
@@ -391,6 +473,10 @@ export const useStockTransfersDataStore = defineStore('stockTransfersData', () =
       toast.warning('Every line needs a product and a quantity greater than 0.')
       return { success: false }
     }
+    if (payload.destinationId !== undefined && payload.sourceId === payload.destinationId) {
+      toast.warning(payload.sourceId == null ? 'Pick the branch to send to.' : 'The source and destination are the same warehouse.')
+      return { success: false }
+    }
 
     loading.value = true
     let draftId = payload.draftId ?? null
@@ -399,7 +485,7 @@ export const useStockTransfersDataStore = defineStore('stockTransfersData', () =
     if (draftId) {
       const { data: updated, error: updateError } = await supabase
         .from('transactions')
-        .update({ warehouse_id: payload.warehouseId, remarks: payload.remarks || null, updated_at: new Date().toISOString() })
+        .update({ ...routeColumns(payload), remarks: payload.remarks || null, updated_at: new Date().toISOString() })
         .eq('id', draftId)
         .eq('transaction_type', 'stock_transfer')
         .eq('status', 'draft')
@@ -428,7 +514,7 @@ export const useStockTransfersDataStore = defineStore('stockTransfersData', () =
         .insert({
           transaction_type: 'stock_transfer',
           status: 'draft',
-          warehouse_id: payload.warehouseId,
+          ...routeColumns(payload),
           remarks: payload.remarks || null,
           created_by: user.id,
         })
@@ -490,7 +576,7 @@ export const useStockTransfersDataStore = defineStore('stockTransfersData', () =
     loading.value = true
     const { data: draft, error: fetchError } = await supabase
       .from('transactions')
-      .select('id, status, warehouse_id, transaction_items!transaction_items_transaction_id_fkey(product_id, qty_stock_out)')
+      .select('id, status, warehouse_id, source_warehouse_id, transaction_items!transaction_items_transaction_id_fkey(product_id, qty_stock_out)')
       .eq('id', draftId)
       .eq('transaction_type', 'stock_transfer')
       .maybeSingle()
@@ -500,18 +586,18 @@ export const useStockTransfersDataStore = defineStore('stockTransfersData', () =
       toast.error(fetchError?.message || 'This draft was already submitted or deleted.')
       return { success: false }
     }
-    if (!draft.warehouse_id) {
+    const destinationId = transferDestination(draft)
+    if (destinationId === undefined) {
       loading.value = false
       toast.warning('Pick a destination warehouse before submitting.')
       return { success: false }
     }
-    // The same check a direct request makes: the warehouse may have been
+    // The same check a direct request makes: a warehouse may have been
     // removed since the draft was saved.
-    const { data: warehouse } = await supabase
-      .from('warehouses').select('id').eq('id', draft.warehouse_id).maybeSingle()
-    if (!warehouse) {
+    const badRoute = await routeProblem({ sourceId: draft.source_warehouse_id, destinationId })
+    if (badRoute) {
       loading.value = false
-      toast.error('The destination warehouse on this draft no longer exists. Pick another one.')
+      toast.error(badRoute)
       return { success: false }
     }
     const lines = (draft.transaction_items ?? []) as unknown as { product_id: number; qty_stock_out: number | null }[]
@@ -526,16 +612,18 @@ export const useStockTransfersDataStore = defineStore('stockTransfersData', () =
       return { success: false }
     }
 
-    const priceCheck = await findUnpricedProducts(lines.map(l => l.product_id))
-    if (priceCheck.failed) {
-      loading.value = false
-      toast.error('Could not verify selling prices. Try again before requesting this transfer.')
-      return { success: false }
-    }
-    if (priceCheck.rows.length) {
-      loading.value = false
-      reportUnpriced(priceCheck.rows)
-      return { success: false }
+    if (destinationId != null) {
+      const priceCheck = await findUnpricedProducts(lines.map(l => l.product_id))
+      if (priceCheck.failed) {
+        loading.value = false
+        toast.error('Could not verify selling prices. Try again before requesting this transfer.')
+        return { success: false }
+      }
+      if (priceCheck.rows.length) {
+        loading.value = false
+        reportUnpriced(priceCheck.rows)
+        return { success: false }
+      }
     }
 
     const year = new Date().getFullYear().toString()
@@ -612,21 +700,13 @@ export const useStockTransfersDataStore = defineStore('stockTransfersData', () =
   }
 
   /**
-   * Warehouse on-hand per product, read fresh. Lets an approver see which
-   * lines are short before pressing Approve. Null when the read fails — the
-   * caller shows nothing rather than a guess, and approveTransfer still checks.
+   * On-hand per product at the transfer's SOURCE, read fresh. Lets an approver
+   * see which lines are short before pressing Approve. Null when the read fails
+   * — the caller shows nothing rather than a guess, and approveTransfer still checks.
    */
-  async function fetchMainStock(productIds: number[]): Promise<Map<number, number> | null> {
+  async function fetchSourceStock(sourceId: StockLocationId, productIds: number[]): Promise<Map<number, number> | null> {
     if (!productIds.length) return new Map()
-    const { data, error: stockError } = await supabase
-      .from('products')
-      .select('id, current_stock')
-      .in('id', productIds)
-    if (stockError) {
-      console.warn('fetchMainStock: could not read warehouse stock:', stockError.message)
-      return null
-    }
-    return new Map((data ?? []).map((p) => [p.id as number, (p.current_stock as number | null) ?? 0]))
+    return sourcing.availabilityAt(sourceId, productIds)
   }
 
   /** "ACETYLCYSTEINE  200MG" and "acetylcysteine 200mg" are the same product. */
@@ -715,11 +795,16 @@ export const useStockTransfersDataStore = defineStore('stockTransfersData', () =
 
     const { data: transfer, error: fetchError } = await supabase
       .from('transactions')
-      .select('id, status, updated_at, transfer_no, transaction_items!transaction_items_transaction_id_fkey(id, product_id, qty_stock_out)')
+      .select('id, status, updated_at, transfer_no, source_warehouse_id, transaction_items!transaction_items_transaction_id_fkey(id, product_id, qty_stock_out)')
       .eq('id', transferId)
       .eq('transaction_type', 'stock_transfer')
       .maybeSingle()
     if (fetchError || !transfer) { toast.error('Transfer not found.'); return { success: false } }
+    // The other batches on offer are the MAIN warehouse's stock.
+    if (transfer.source_warehouse_id != null) {
+      toast.error('Another batch can only be sent on a transfer from the main warehouse.')
+      return { success: false }
+    }
     if (transfer.status === lineChangeStatus && !(await clearStaleLineChange(transferId, transfer.updated_at))) {
       toast.error('Another line on this transfer is being changed right now. Try again in a moment.')
       return { success: false }
@@ -872,14 +957,19 @@ export const useStockTransfersDataStore = defineStore('stockTransfersData', () =
     return (data ?? []) as TransferSubstitutionNote[]
   }
 
-  // Warehouse approves: deduct products.current_stock per product (was transfer_approve).
+  // Warehouse approves: deduct the stock at the transfer's SOURCE per product
+  // (was transfer_approve; main only until sources were recorded).
   //
-  // 1. Read-only checks: prices, then stock per product — every shortage listed.
+  // 1. Read-only checks: prices (only when a branch receives it), expiry (a
+  //    branch-to-branch transfer can't pass expired stock on; a return to main
+  //    is how it gets back for disposal), then stock per product — every
+  //    shortage listed.
   // 2. CLAIM the transfer: flip pending_approval -> approved in one guarded
   //    write. A double-click or a second approver finds nothing to flip and
   //    stops there; before, both passed the status check and both deducted.
-  // 3. Deduct each product through adjustMainStock, which cannot overwrite a
-  //    movement that lands at the same time.
+  // 3. Deduct each product: from main through adjustMainStock, which cannot
+  //    overwrite a movement that lands at the same time; from a branch through
+  //    the stock resolver (drawStock), all of it or none.
   // 4. Any failure after the claim puts back what was deducted and returns the
   //    transfer to Pending Approval, so a retry starts clean instead of
   //    deducting a second time.
@@ -891,7 +981,7 @@ export const useStockTransfersDataStore = defineStore('stockTransfersData', () =
 
     const { data: transfer, error: fetchError } = await supabase
       .from('transactions')
-      .select('id, status, updated_at, transaction_items!transaction_items_transaction_id_fkey(product_id, qty_stock_out)')
+      .select('id, status, updated_at, warehouse_id, source_warehouse_id, source_warehouse:source_warehouse_id(name), transaction_items!transaction_items_transaction_id_fkey(product_id, qty_stock_out)')
       .eq('id', transferId)
       .eq('transaction_type', 'stock_transfer')
       .maybeSingle()
@@ -913,18 +1003,30 @@ export const useStockTransfersDataStore = defineStore('stockTransfersData', () =
       return false
     }
 
-    const lines = ((transfer.transaction_items ?? []) as unknown as { product_id: number; qty_stock_out: number | null }[])
-      .map(li => ({ product_id: li.product_id, qty: li.qty_stock_out ?? 0 }))
-    const priceCheck = await findUnpricedProducts(lines.map(l => l.product_id))
-    if (priceCheck.failed) {
+    const sourceId: StockLocationId = transfer.source_warehouse_id ?? null
+    const destinationId = transferDestination(transfer)
+    if (destinationId === undefined) {
       loading.value = false
-      toast.error('Could not verify selling prices. Try again before approving this transfer.')
+      toast.error('Transfer has no destination warehouse.')
       return false
     }
-    if (priceCheck.rows.length) {
-      loading.value = false
-      reportUnpriced(priceCheck.rows)
-      return false
+    const toMain = destinationId === null
+    const sourceName = locationName(sourceId, transfer.source_warehouse as unknown as { name?: string } | null)
+
+    const lines = ((transfer.transaction_items ?? []) as unknown as { product_id: number; qty_stock_out: number | null }[])
+      .map(li => ({ product_id: li.product_id, qty: li.qty_stock_out ?? 0 }))
+    if (!toMain) {
+      const priceCheck = await findUnpricedProducts(lines.map(l => l.product_id))
+      if (priceCheck.failed) {
+        loading.value = false
+        toast.error('Could not verify selling prices. Try again before approving this transfer.')
+        return false
+      }
+      if (priceCheck.rows.length) {
+        loading.value = false
+        reportUnpriced(priceCheck.rows)
+        return false
+      }
     }
 
     // Totalled per product: two lines of the same product were checked one at a
@@ -937,13 +1039,38 @@ export const useStockTransfersDataStore = defineStore('stockTransfersData', () =
       .from('products')
       .select('id, product_name, sku, batch_no, expiry_date, current_stock')
       .in('id', [...needed.keys()])
-    if (productsError) {
+    // Main's stock is on the product row; a branch's is in warehouse_products.
+    const branchStock = sourceId == null ? new Map<number, number>() : await sourcing.availabilityAt(sourceId, [...needed.keys()])
+    if (productsError || !branchStock) {
       loading.value = false
       handleError(productsError, 'Could not check warehouse stock.')
-      toast.error('Could not check warehouse stock. Nothing was approved — try again.')
+      toast.error(`Could not check the stock at ${sourceName}. Nothing was approved — try again.`)
       return false
     }
     const productById = new Map((products ?? []).map((p) => [p.id as number, p]))
+    const onHandAtSource = (productId: number) => (sourceId == null
+      ? (productById.get(productId)?.current_stock as number | null | undefined) ?? 0
+      : branchStock.get(productId) ?? 0)
+
+    // A branch must not pass expired stock to another branch, which would sell
+    // it. (Main → branch is unchanged here; a return to main may carry it.)
+    if (sourceId != null && !toMain) {
+      if (!(await productsStore.ensureExpiredProductIds())) {
+        loading.value = false
+        toast.error('Could not check product expiry. Nothing was approved — try again.')
+        return false
+      }
+      const expired = productsStore.expiredAmong([...needed.keys()])
+      if (expired.length) {
+        loading.value = false
+        issues.showIssues({
+          title: 'Expired stock on this transfer',
+          message: 'This transfer was not approved. These have expired and cannot go to another branch — send them back to the main warehouse instead:',
+          rows: expired.map((id) => issueRow(productById.get(id), id, 'Expired')),
+        })
+        return false
+      }
+    }
 
     // Every short line is reported at once, by name and batch — not the first
     // one only, by id ("product 11"), which sent staff to look them up one by
@@ -952,7 +1079,7 @@ export const useStockTransfersDataStore = defineStore('stockTransfersData', () =
     const shortages: IssueRow[] = []
     for (const [productId, qty] of needed) {
       const product = productById.get(productId)
-      const onHand = product?.current_stock ?? 0
+      const onHand = onHandAtSource(productId)
       if (!product || onHand < qty) {
         shortages.push(issueRow(product, productId, product ? `Needs ${qty} · ${onHand} on hand` : 'Product not found'))
         continue
@@ -964,8 +1091,8 @@ export const useStockTransfersDataStore = defineStore('stockTransfersData', () =
     if (shortages.length) {
       loading.value = false
       issues.showIssues({
-        title: 'Not enough warehouse stock',
-        message: 'This transfer was not approved. The main warehouse is short of these products:',
+        title: 'Not enough stock',
+        message: `This transfer was not approved. ${sourceName} is short of these products:`,
         rows: shortages,
         footnote: 'The transfer also lists its short lines first, marked in red.',
       })
@@ -1018,18 +1145,38 @@ export const useStockTransfersDataStore = defineStore('stockTransfersData', () =
       return false
     }
 
+    // Take from / put back at the source, whichever kind of place it is.
+    async function takeFromSource(productId: number, qty: number): Promise<string | null> {
+      const label = describeProduct(productById.get(productId), productId)
+      if (sourceId == null) {
+        const result = await productsStore.adjustMainStock(productId, -qty)
+        if (result.ok) return null
+        return result.reason === 'insufficient'
+          ? `${label} now has only ${result.onHand ?? 0} on hand (it changed while approving)`
+          : `stock for ${label} could not be updated (${result.message ?? result.reason})`
+      }
+      // Expired stock may only be drawn for a return to main (checked above).
+      if (await sourcing.drawStock(sourceId, productId, qty, { allowExpired: toMain })) return null
+      return `${label} could not be taken from ${sourceName} (${sourcing.error || 'not enough on hand now — it changed while approving'})`
+    }
+    async function putBackAtSource(productId: number, qty: number): Promise<boolean> {
+      if (sourceId == null) return (await productsStore.adjustMainStock(productId, qty)).ok
+      return sourcing.returnStock(sourceId, productId, qty)
+    }
+
     const deducted: { productId: number; qty: number }[] = []
     for (const check of stockChecks) {
-      const result = await productsStore.adjustMainStock(check.product_id, -check.qty)
-      if (result.ok) {
+      const why = await takeFromSource(check.product_id, check.qty)
+      if (why === null) {
         deducted.push({ productId: check.product_id, qty: check.qty })
         continue
       }
       // Put back what was taken and reopen the transfer for approval.
       const unrestored: IssueRow[] = []
       for (const d of deducted) {
-        const back = await productsStore.adjustMainStock(d.productId, d.qty)
-        if (!back.ok) unrestored.push(issueRow(productById.get(d.productId), d.productId, `${d.qty} not put back — correct by hand`))
+        if (!(await putBackAtSource(d.productId, d.qty))) {
+          unrestored.push(issueRow(productById.get(d.productId), d.productId, `${d.qty} not put back at ${sourceName} — correct by hand`))
+        }
       }
       // Checked: if the reopen fails, the transfer still reads Approved with no
       // stock moved, and the branch could receive goods that never left.
@@ -1040,10 +1187,6 @@ export const useStockTransfersDataStore = defineStore('stockTransfersData', () =
         .eq('status', 'approved')
         .select('id')
       const stillApproved = !!reopenError || !reopened?.length
-      const label = describeProduct(productById.get(check.product_id), check.product_id)
-      const why = result.reason === 'insufficient'
-        ? `${label} now has only ${result.onHand ?? 0} on hand (it changed while approving)`
-        : `stock for ${label} could not be updated (${result.message ?? result.reason})`
       const stillApprovedNote = 'The transfer still shows as Approved — set it back to Pending Approval before anyone receives it.'
       loading.value = false
       if (unrestored.length) {
@@ -1073,7 +1216,7 @@ export const useStockTransfersDataStore = defineStore('stockTransfersData', () =
     if (logError) console.warn('approveTransfer: activity log insert failed:', logError.message)
 
     loading.value = false
-    toast.success('Stock transfer approved and deducted from warehouse stock.')
+    toast.success(`Stock transfer approved and deducted from ${sourceName}.`)
     await fetchTransfers()
     return true
   }
@@ -1120,8 +1263,9 @@ export const useStockTransfersDataStore = defineStore('stockTransfersData', () =
     return true
   }
 
-  // Branch receives: record received_qty per line + add to warehouse_products (was
-  // transfer_receive). Best-effort, not atomic: a failure partway through a
+  // The destination receives: record received_qty per line + add the stock there
+  // — warehouse_products for a branch, products.current_stock for a return to
+  // main (was transfer_receive). Best-effort, not atomic: a failure partway through a
   // multi-line receipt can leave some lines recorded / stock updated and others
   // not (accepted trade-off, JS-over-RPC convention) — status stays 'approved'
   // in that case so the UI lets the caller retry. Each line is guarded by its
@@ -1138,7 +1282,7 @@ export const useStockTransfersDataStore = defineStore('stockTransfersData', () =
 
     const { data: transfer, error: fetchError } = await supabase
       .from('transactions')
-      .select('id, status, warehouse_id')
+      .select('id, status, warehouse_id, source_warehouse_id')
       .eq('id', transferId)
       .eq('transaction_type', 'stock_transfer')
       .maybeSingle()
@@ -1149,12 +1293,13 @@ export const useStockTransfersDataStore = defineStore('stockTransfersData', () =
       toast.error(fetchError?.message || 'Transfer not found.')
       return false
     }
+    const destinationId = transferDestination(transfer)
     if (transfer.status !== 'approved') {
       loading.value = false
       toast.error('Transfer is not approved.')
       return false
     }
-    if (!transfer.warehouse_id) {
+    if (destinationId === undefined) {
       loading.value = false
       toast.error('Transfer has no destination warehouse.')
       return false
@@ -1179,37 +1324,25 @@ export const useStockTransfersDataStore = defineStore('stockTransfersData', () =
       if (!item?.product_id) continue
       if (item.actual_count_stock_out != null) continue
 
-      // The branch's row for this product. Scoped to a real warehouse_id, so it
-      // can never match a MAIN-warehouse row (those carry warehouse_id NULL and
-      // hold the reservation FKs -- crediting one here would corrupt them).
-      const { data: existingStock } = await supabase
-        .from('warehouse_products')
-        .select('id, total_qty')
-        .eq('warehouse_id', transfer.warehouse_id)
-        .eq('product_id', item.product_id)
-        .maybeSingle()
-
       // Apply the stock credit first, mark the line as received last — so
       // "actual_count_stock_out is set" reliably implies "stock was applied."
-      // A branch that has never held this product gets its row created here.
-      const { error: stockError } = existingStock
-        ? await supabase
-            .from('warehouse_products')
-            .update({ total_qty: (existingStock.total_qty ?? 0) + received.received_qty })
-            .eq('id', existingStock.id)
-        : await supabase
-            .from('warehouse_products')
-            .insert({
-              warehouse_id: transfer.warehouse_id,
-              product_id: item.product_id,
-              total_qty: received.received_qty,
-              is_main_warehouse: false,
-            })
-
-      if (stockError) {
+      // Main: through adjustMainStock, which cannot overwrite a movement landing
+      // at the same time. A branch: through the stock resolver, which adds to
+      // the branch's existing row (never a main-warehouse row, which holds the
+      // reservation FKs) or creates one if the branch has never held it.
+      let creditProblem: string | null = null
+      if (received.received_qty > 0) {
+        if (destinationId === null) {
+          const back = await productsStore.adjustMainStock(item.product_id, received.received_qty)
+          if (!back.ok) creditProblem = `Main warehouse stock could not be updated (${back.message ?? back.reason}).`
+        } else if (!(await sourcing.returnStock(destinationId, item.product_id, received.received_qty))) {
+          creditProblem = `Warehouse stock could not be updated (${sourcing.error || 'try again'}).`
+        }
+      }
+      if (creditProblem) {
         loading.value = false
-        handleError(stockError, 'Failed to update warehouse stock.')
-        toast.error(stockError.message || 'Failed to update warehouse stock.')
+        handleError(null, 'Failed to update warehouse stock.')
+        toast.error(`${creditProblem} Lines not yet received stay open — try again.`)
         return false
       }
 
@@ -1238,7 +1371,9 @@ export const useStockTransfersDataStore = defineStore('stockTransfersData', () =
     }
 
     const { error: logError } = await supabase.from('logs').insert({
-      action: 'received', description: `Stock transfer received into warehouse ${transfer.warehouse_id}`,
+      action: 'received', description: destinationId === null
+        ? 'Stock transfer received back into the main warehouse'
+        : `Stock transfer received into warehouse ${destinationId}`,
       module: 'warehouse', created_by: user.id, transaction_id: transferId,
     })
     if (logError) console.warn('receiveTransfer: activity log insert failed:', logError.message)
@@ -1271,7 +1406,7 @@ export const useStockTransfersDataStore = defineStore('stockTransfersData', () =
     submitTransferDraft,
     deleteTransferDraft,
     approveTransfer,
-    fetchMainStock,
+    fetchSourceStock,
     fetchTransferSubstitutes,
     substituteTransferLine,
     fetchSubstitutionNotes,

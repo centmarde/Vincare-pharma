@@ -157,7 +157,7 @@ export async function fetchStockReconciliation(options: { forceRefresh?: boolean
     // beyond it simply went unchecked, and their movements uncounted.
     const [stockInRes, transferRes, saleRes, ethicalRes, inhouseRes, warehouseRes, outletRes, voidedPsdRes, outletsRes] = await Promise.all([
       allRows(() => supabase.from('transaction_items').select('id, product_id, qty_stock_in, transaction:transaction_id!inner(transaction_type)').eq('transaction.transaction_type', 'stock_in').order('id', { ascending: true })),
-      allRows(() => supabase.from('transaction_items').select('id, product_id, qty_stock_out, actual_count_stock_out, transaction:transaction_id!inner(transaction_type, status, outlet_id)').eq('transaction.transaction_type', 'stock_transfer').order('id', { ascending: true })),
+      allRows(() => supabase.from('transaction_items').select('id, product_id, qty_stock_out, actual_count_stock_out, transaction:transaction_id!inner(transaction_type, status, outlet_id, warehouse_id, source_warehouse_id)').eq('transaction.transaction_type', 'stock_transfer').order('id', { ascending: true })),
       allRows(() => supabase.from('transaction_items').select('id, product_id, transaction_id, qty_stock_out, transaction:transaction_id!inner(transaction_type, status, outlet_id)').eq('transaction.transaction_type', 'sale').order('id', { ascending: true })),
       allRows(() => supabase.from('transaction_items').select('id, product_id, actual_count_stock_out, transaction:transaction_id!inner(transaction_type, status, warehouse_id)').eq('transaction.transaction_type', 'ethical_order').order('id', { ascending: true })),
       allRows(() => supabase.from('transaction_items').select('id, product_id, actual_count_stock_out, transaction:transaction_id!inner(transaction_type)').eq('transaction.transaction_type', 'inhouse_order').order('id', { ascending: true })),
@@ -189,7 +189,14 @@ export async function fetchStockReconciliation(options: { forceRefresh?: boolean
     for (const r of (transferRes.data || []) as any[]) {
       const t = r.transaction
       if (!t || !['approved', 'completed'].includes(t.status)) continue
-      if (r.product_id != null) bump(expectedWarehouse, r.product_id, -(r.qty_stock_out ?? 0))
+      // Only movements in or out of MAIN count here: a transfer leaves main
+      // when approved (source null = main), and a return comes back to main
+      // when received (from a branch with no destination branch). Branch to
+      // branch never touches main.
+      const fromMain = t.source_warehouse_id == null
+      const toMain = !fromMain && t.warehouse_id == null
+      if (r.product_id != null && fromMain) bump(expectedWarehouse, r.product_id, -(r.qty_stock_out ?? 0))
+      if (r.product_id != null && toMain && t.status === 'completed') bump(expectedWarehouse, r.product_id, r.actual_count_stock_out ?? 0)
       const code = outletCodeById.get(t.outlet_id)
       if (t.status === 'completed' && r.product_id != null && (code === 'EXELMED' || code === 'ETHICAL')) {
         bump(expectedOutlet[code as 'EXELMED' | 'ETHICAL'], r.product_id, r.actual_count_stock_out ?? 0)

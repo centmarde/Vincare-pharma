@@ -17,8 +17,8 @@ const emit = defineEmits<{
 }>()
 
 const {
-  loading, warehouseId, remarks, items, isEditingDraft,
-  warehouseOptions,
+  loading, fromKey, destinationKey, remarks, items, isEditingDraft,
+  fromOptions, destinationOptions, isReturnToMain,
   addItem, removeItem, applyPickedProduct, handleSubmit, saveAsDraft, discardDraft, init,
 } = useStockTransferRequest(() => emit('created'))
 
@@ -65,16 +65,31 @@ watch(
 
       <v-card-text class="pa-4 pa-sm-5">
         <v-row dense>
-          <v-col cols="12">
-            <label class="field-label">Destination Warehouse <span class="text-error">*</span></label>
+          <v-col cols="12" sm="6">
+            <label class="field-label">From <span class="text-error">*</span></label>
             <v-select
-              v-model="warehouseId"
-              :items="warehouseOptions"
-              placeholder="Select destination branch"
+              v-model="fromKey"
+              :items="fromOptions"
               variant="outlined"
               density="compact"
               hide-details
             />
+          </v-col>
+          <v-col cols="12" sm="6">
+            <label class="field-label">To <span class="text-error">*</span></label>
+            <v-select
+              v-model="destinationKey"
+              :items="destinationOptions"
+              placeholder="Select where it goes"
+              variant="outlined"
+              density="compact"
+              hide-details
+            />
+          </v-col>
+          <v-col v-if="isReturnToMain" cols="12">
+            <v-alert type="info" variant="tonal" density="compact" icon="mdi-keyboard-return">
+              Returning stock to the main warehouse. Expired stock may be included; the main warehouse receives it.
+            </v-alert>
           </v-col>
 
           <v-col cols="12">
