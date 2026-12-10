@@ -192,7 +192,12 @@ watch(
       </v-card-actions>
     </v-card>
 
-    <ProductPickerDialog v-model="showProductPicker" mode="batch" @select="onProductSelected" />
+    <ProductPickerDialog
+      v-model="showProductPicker"
+      mode="batch"
+      :allow-expired="isReturnToMain"
+      @select="onProductSelected"
+    />
   </v-dialog>
 </template>
 

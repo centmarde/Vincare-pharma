@@ -1268,9 +1268,10 @@ export const useStockTransfersDataStore = defineStore('stockTransfersData', () =
   // main (was transfer_receive). Best-effort, not atomic: a failure partway through a
   // multi-line receipt can leave some lines recorded / stock updated and others
   // not (accepted trade-off, JS-over-RPC convention) — status stays 'approved'
-  // in that case so the UI lets the caller retry. Each line is guarded by its
-  // own actual_count_stock_out (skip if already set) so a retry can't
-  // re-credit the branch for lines that already fully succeeded.
+  // in that case so the UI lets the caller retry. Each line is CLAIMED first by
+  // setting its actual_count_stock_out only where it is still empty, so a retry
+  // or a second person receiving at the same time can never credit a line twice;
+  // a failed credit clears the claim again so the line stays open.
   const receiveTransfer = async (
     transferId: number,
     receivedItems: { item_id: number; received_qty: number }[],
@@ -1324,8 +1325,24 @@ export const useStockTransfersDataStore = defineStore('stockTransfersData', () =
       if (!item?.product_id) continue
       if (item.actual_count_stock_out != null) continue
 
-      // Apply the stock credit first, mark the line as received last — so
-      // "actual_count_stock_out is set" reliably implies "stock was applied."
+      // Claim the line before touching stock: the write lands only if nobody
+      // has recorded it yet. No row back means another receive got there first
+      // and already credited it.
+      const { data: claimed, error: claimError } = await supabase
+        .from('transaction_items')
+        .update({ actual_count_stock_out: received.received_qty })
+        .eq('id', received.item_id)
+        .eq('transaction_id', transferId)
+        .is('actual_count_stock_out', null)
+        .select('id')
+      if (claimError) {
+        loading.value = false
+        handleError(claimError, 'Failed to record received quantity.')
+        toast.error(claimError.message || 'Failed to record received quantity.')
+        return false
+      }
+      if (!claimed?.length) continue
+
       // Main: through adjustMainStock, which cannot overwrite a movement landing
       // at the same time. A branch: through the stock resolver, which adds to
       // the branch's existing row (never a main-warehouse row, which holds the
@@ -1340,20 +1357,17 @@ export const useStockTransfersDataStore = defineStore('stockTransfersData', () =
         }
       }
       if (creditProblem) {
+        // Release the claim so the line can be received again.
+        const { error: releaseError } = await supabase
+          .from('transaction_items')
+          .update({ actual_count_stock_out: null })
+          .eq('id', received.item_id)
+          .eq('actual_count_stock_out', received.received_qty)
         loading.value = false
         handleError(null, 'Failed to update warehouse stock.')
-        toast.error(`${creditProblem} Lines not yet received stay open — try again.`)
-        return false
-      }
-
-      const { error: itemError } = await supabase
-        .from('transaction_items')
-        .update({ actual_count_stock_out: received.received_qty })
-        .eq('id', received.item_id)
-      if (itemError) {
-        loading.value = false
-        handleError(itemError, 'Failed to record received quantity.')
-        toast.error(itemError.message || 'Failed to record received quantity.')
+        toast.error(releaseError
+          ? `${creditProblem} The line is still marked received without its stock — fix it by hand before retrying.`
+          : `${creditProblem} Lines not yet received stay open — try again.`)
         return false
       }
     }

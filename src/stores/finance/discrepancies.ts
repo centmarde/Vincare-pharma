@@ -191,12 +191,14 @@ export async function fetchStockReconciliation(options: { forceRefresh?: boolean
       if (!t || !['approved', 'completed'].includes(t.status)) continue
       // Only movements in or out of MAIN count here: a transfer leaves main
       // when approved (source null = main), and a return comes back to main
-      // when received (from a branch with no destination branch). Branch to
-      // branch never touches main.
+      // line by line as each is received (from a branch with no destination
+      // branch) — a set actual_count_stock_out means that line's stock already
+      // landed, even while the transfer itself is still 'approved' after a
+      // receipt that stopped partway. Branch to branch never touches main.
       const fromMain = t.source_warehouse_id == null
       const toMain = !fromMain && t.warehouse_id == null
       if (r.product_id != null && fromMain) bump(expectedWarehouse, r.product_id, -(r.qty_stock_out ?? 0))
-      if (r.product_id != null && toMain && t.status === 'completed') bump(expectedWarehouse, r.product_id, r.actual_count_stock_out ?? 0)
+      if (r.product_id != null && toMain && r.actual_count_stock_out != null) bump(expectedWarehouse, r.product_id, r.actual_count_stock_out)
       const code = outletCodeById.get(t.outlet_id)
       if (t.status === 'completed' && r.product_id != null && (code === 'EXELMED' || code === 'ETHICAL')) {
         bump(expectedOutlet[code as 'EXELMED' | 'ETHICAL'], r.product_id, r.actual_count_stock_out ?? 0)

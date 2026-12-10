@@ -608,7 +608,9 @@ export const useCustomersDataStore = defineStore('customersData', () => {
    * has blank is filled from the other copy. Terms (rows and the older pricing
    * columns, as one set) move over only when the kept copy has none of its own
    * in either form (two sets would price orders twice over); the columns are
-   * written in one update before the rows move, so a retry never sees half a set.
+   * written in one update before the rows move, so a retry never sees half a set,
+   * and a logs row records that this merge copied them, so a retry knows them
+   * from the kept copy's own.
    *
    * Not atomic (JS-over-RPC convention), but ordered so a failure part-way is
    * harmless and a retry finishes it: references move first (each move leaves
@@ -651,10 +653,20 @@ export const useCustomersDataStore = defineStore('customersData', () => {
       const fromRow = from as Record<string, unknown>
       const intoRow = into as Record<string, unknown>
       const sameValue = (a: unknown, b: unknown) => (blank(a) ? blank(b) : !blank(b) && String(a) === String(b))
-      // Pricing columns that are blank, or exactly the other copy's set, are not
-      // the kept copy's own: a set matching in full is what an earlier run wrote.
-      const keptOwnColumns = pricingColumns.some((key) => !blank(intoRow[key]))
-        && !pricingColumns.every((key) => sameValue(intoRow[key], fromRow[key]))
+      // Whether an earlier run of THIS merge already copied the columns is
+      // recorded, not guessed: a logs row is written right after the copy, and
+      // the copy is undone if that row cannot be written. Matching values alone
+      // prove nothing — the kept copy can simply carry the same figures.
+      const provenance = `Copied pricing from customer #${fromId} into #${intoId}:`
+      const { data: priorCopy, error: priorCopyError } = await supabase
+        .from('logs').select('id')
+        .eq('module', 'customers').eq('action', 'customer_merge_pricing')
+        .like('description', `${provenance}%`)
+        .limit(1)
+      if (priorCopyError) throw priorCopyError
+      const columnsCopiedBefore = !!priorCopy?.length
+      // Pricing columns are the kept copy's own unless this merge put them there.
+      const keptOwnColumns = !columnsCopiedBefore && pricingColumns.some((key) => !blank(intoRow[key]))
       const { data: keptTerms, error: termsReadError } = await supabase
         .from('discounts').select('id').eq('customer_id', intoId).limit(1)
       if (termsReadError) throw termsReadError
@@ -662,7 +674,8 @@ export const useCustomersDataStore = defineStore('customersData', () => {
       // run had already written the columns, so either way nothing is left to copy.
       const keptHasTerms = !!keptTerms?.length || keptOwnColumns
 
-      if (!keptHasTerms && !pricingColumns.every((key) => sameValue(intoRow[key], fromRow[key]))) {
+      const fromHasColumns = pricingColumns.some((key) => !blank(fromRow[key]))
+      if (!keptHasTerms && !columnsCopiedBefore && fromHasColumns) {
         const pricing = Object.fromEntries(pricingColumns.filter((key) => !blank(fromRow[key])).map((key) => [key, fromRow[key]]))
         // Only if the kept copy's pricing is still what was read: terms someone
         // saved on it meanwhile are never overwritten.
@@ -673,6 +686,30 @@ export const useCustomersDataStore = defineStore('customersData', () => {
         const { data: wrote, error: pricingError } = await write.select('id')
         if (pricingError) return { success: false, error: `Copying its pricing failed (${pricingError.message}). Its orders were moved; the copy was not deleted — run the merge again to finish.` }
         if (!wrote?.length) return { success: false, error: 'The kept copy\'s terms changed while merging. Nothing was deleted — check its terms and run the merge again.' }
+
+        const { user: copier } = await useAuthUserStore().getCurrentUser()
+        const { error: provenanceError } = await supabase.from('logs').insert({
+          created_by: copier?.id ?? null, action: 'customer_merge_pricing', module: 'customers', transaction_id: null,
+          description: `${provenance} ${Object.entries(pricing).map(([key, value]) => `${key}=${String(value)}`).join(', ')}`,
+        })
+        if (provenanceError) {
+          // Without the record a retry would read the copied figures as the kept
+          // copy's own and drop the other copy's terms rows — so take them back
+          // off (only if still exactly what was written).
+          const restore = Object.fromEntries(pricingColumns.map((key) => [key, intoRow[key] ?? null]))
+          let undo = supabase.from('customers').update(restore).eq('id', intoId)
+          for (const key of pricingColumns) {
+            const value = key in pricing ? pricing[key] : intoRow[key]
+            undo = value == null ? undo.is(key, null) : undo.eq(key, value as string)
+          }
+          const { data: undone, error: undoError } = await undo.select('id')
+          return {
+            success: false,
+            error: undoError || !undone?.length
+              ? `Its pricing was copied but the record of that could not be saved (${provenanceError.message}). Check the kept copy's markup, discount and rebate before merging again.`
+              : `Copying its pricing could not be recorded (${provenanceError.message}). Nothing was deleted — run the merge again.`,
+          }
+        }
       }
 
       const { error: termsError } = keptHasTerms

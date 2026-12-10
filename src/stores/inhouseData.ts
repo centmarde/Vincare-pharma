@@ -14,7 +14,7 @@ import { useCustomersDataStore } from '@/stores/customersData'
 import type { CustomerType } from '@/stores/customersData'
 import type { Shortfall, CanvassQuote, CanvassSelection, CanvassPRResult } from '@/utils/canvassTypes'
 import { govtShelfLife, QUALIFICATION_MONTHS } from '@/utils/qualification'
-import { describeProduct, formatCurrency } from '@/utils/helpers'
+import { describeProduct, formatCurrency, getErrorMessage } from '@/utils/helpers'
 import { documentDateProblem, storedDocumentDate } from '@/utils/documentDate'
 import { isCreditSettlement, paymentDiscount } from '@/utils/paymentMethods'
 import { collectionCreatedAt, paidBeforeDocument, paidSoFar, paymentDateProblem, roundPeso, saveOrderBalance, settleAgainst } from '@/stores/shared/collectionSettlement'
@@ -627,26 +627,34 @@ export const useInhouseDataStore = defineStore('inhouseData', () => {
   // either way. Both the claims and the receipts must cover the order; a
   // failed read counts as not complete (the order stays open, nothing lost).
   async function deliveryComplete(orderId: number): Promise<boolean> {
-    const [{ data: lines, error: linesError }, { data: receipts, error: receiptsError }] = await Promise.all([
-      supabase.from('transaction_items')
-        .select('product_id, qty_stock_out, actual_count_stock_out').eq('transaction_id', orderId),
-      supabase.from('delivery_receipts')
-        .select('delivery_receipt_items(product_id, qty)').eq('order_id', orderId),
-    ])
-    if (linesError || receiptsError) {
-      console.warn('deliveryComplete: could not read the order or its receipts:', (linesError ?? receiptsError)!.message)
+    // Both reads page past PostgREST's 1000-row cap: a cut-off receipt list
+    // would read as "not fully delivered" and leave a finished order open.
+    let orderLines: { product_id: number | null; qty_stock_out: number | null; actual_count_stock_out: number | null }[]
+    let receiptLines: { product_id: number | null; qty: number | null }[]
+    try {
+      [orderLines, receiptLines] = await Promise.all([
+        fetchAllRows<{ id: number; product_id: number | null; qty_stock_out: number | null; actual_count_stock_out: number | null }>(() =>
+          supabase.from('transaction_items')
+            .select('id, product_id, qty_stock_out, actual_count_stock_out')
+            .eq('transaction_id', orderId)
+            .order('id', { ascending: true })),
+        fetchAllRows<{ id: number; product_id: number | null; qty: number | null }>(() =>
+          supabase.from('delivery_receipt_items')
+            .select('id, product_id, qty, receipt:delivery_receipt_id!inner(order_id)')
+            .eq('receipt.order_id', orderId)
+            .order('id', { ascending: true })),
+      ])
+    } catch (err) {
+      console.warn('deliveryComplete: could not read the order or its receipts:', getErrorMessage(err))
       return false
     }
-    const orderLines = (lines ?? []) as { product_id: number | null; qty_stock_out: number | null; actual_count_stock_out: number | null }[]
     if (!orderLines.length) return false
     if (orderLines.some((l) => (l.actual_count_stock_out ?? 0) < (l.qty_stock_out ?? 0))) return false
 
     const needed = new Map<number | null, number>()
     for (const l of orderLines) needed.set(l.product_id, (needed.get(l.product_id) ?? 0) + (l.qty_stock_out ?? 0))
     const receipted = new Map<number | null, number>()
-    for (const r of (receipts ?? []) as { delivery_receipt_items: { product_id: number | null; qty: number | null }[] | null }[]) {
-      for (const i of r.delivery_receipt_items ?? []) receipted.set(i.product_id, (receipted.get(i.product_id) ?? 0) + (i.qty ?? 0))
-    }
+    for (const i of receiptLines) receipted.set(i.product_id, (receipted.get(i.product_id) ?? 0) + (i.qty ?? 0))
     return [...needed].every(([productId, qty]) => (receipted.get(productId) ?? 0) >= qty)
   }
 
@@ -787,6 +795,8 @@ export const useInhouseDataStore = defineStore('inhouseData', () => {
     }
     // Today's delivery keeps the real time; only an earlier day carries its date.
     const deliveredOn = storedDocumentDate(opts.deliveredOn) ?? null
+    // Local midnight of the delivery day (validated above), or now.
+    const shelfLifeAsOf = opts.deliveredOn ? new Date(`${opts.deliveredOn.slice(0, 10)}T00:00:00`) : new Date()
 
     // Read ONCE for the whole order, not per line: the approval is a
     // per-order decision ("this order may ship short-dated stock"), and asking
@@ -867,7 +877,9 @@ export const useInhouseDataStore = defineStore('inhouseData', () => {
       // SHORT-DATED is a contract term the business may waive, so an executive
       // approval on this order lets it through; without one it still blocks,
       // pointing at how to get it.
-      const shelf = govtShelfLife(product?.expiry_date as string | null)
+      // Judged on the day the goods went out: a paper DR entered late must not
+      // be refused for shelf life the batch only lost after it was delivered.
+      const shelf = govtShelfLife(product?.expiry_date as string | null, shelfLifeAsOf)
       if (!shelf.ok && shelf.reason === 'expired') {
         problems.push(issueRow(product, item.product_id, 'Expired — cannot be delivered'))
         continue
