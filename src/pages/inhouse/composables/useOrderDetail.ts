@@ -353,15 +353,24 @@ export function useOrderDetail(order: () => InhouseOrderType | null, onChanged: 
    * Which of this order’s lines are short-dated, and whether an approval
    * already exists for them.
    *
-   * Read-only — EXPIRED lines are excluded because no approval can make
+   * Judged on the delivery date being entered, the same day deliver() checks
+   * against: a paper DR entered late can need approval for a batch that has
+   * expired since, and hiding the request would leave it undeliverable.
+   * EXPIRED (on that day) lines are excluded because no approval can make
    * expired goods deliverable, so offering to request one would be a lie.
    */
-  async function loadShortDated(id: number) {
-    const o = order()
-    const lines = o?.items ?? []
-    shortDatedBatches.value = lines
+  function shortDatedAsOf(): Date {
+    // An invalid or out-of-range date is refused at delivery anyway; until it
+    // is fixed, judge against today.
+    return deliveredOn.value && !deliveryDateError.value
+      ? new Date(`${deliveredOn.value.slice(0, 10)}T00:00:00`)
+      : new Date()
+  }
+  function shortDatedLines(): ShortDatedBatch[] {
+    const asOf = shortDatedAsOf()
+    return (order()?.items ?? [])
       .filter((li: any) => {
-        const shelf = govtShelfLife(li.product?.expiry_date ?? null)
+        const shelf = govtShelfLife(li.product?.expiry_date ?? null, asOf)
         return !shelf.ok && shelf.reason === 'short_dated'
       })
       .map((li: any) => ({
@@ -370,8 +379,18 @@ export function useOrderDetail(order: () => InhouseOrderType | null, onChanged: 
         batch_no: li.product?.batch_no ?? null,
         expiry_date: li.product?.expiry_date ?? null,
       }))
+  }
+  async function loadShortDated(id: number) {
+    shortDatedBatches.value = shortDatedLines()
     shortDatedRequest.value = await shortDatedStore.requestFor(id)
   }
+  // A different delivery date can change which lines need approval.
+  watch(deliveredOn, () => {
+    const o = order()
+    if (o && (o.status === 'awaiting_stock' || o.status === 'ready' || o.status === 'delivered')) {
+      shortDatedBatches.value = shortDatedLines()
+    }
+  })
 
   async function requestShortDatedApproval() {
     const o = order(); if (!o) return

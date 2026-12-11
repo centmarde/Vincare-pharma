@@ -287,6 +287,40 @@ export const useStockTransfersDataStore = defineStore('stockTransfersData', () =
   }
   const clearError = () => { error.value = '' }
 
+  /**
+   * Expired stock never goes to a branch, which would sell it — from main or
+   * from another branch. Only a return to main may carry it. Checked at request
+   * and again at approval: lines picked for a return stay on the form if the
+   * route is then changed, and a batch can expire while a request waits.
+   * Shows the reason itself; true = refused (or the check could not run).
+   */
+  async function refuseExpiredToBranch(
+    productIds: number[],
+    sourceIsMain: boolean,
+    known?: Map<number, Record<string, unknown>>,
+  ): Promise<boolean> {
+    if (!(await productsStore.ensureExpiredProductIds())) {
+      toast.error('Could not check product expiry. Nothing was saved — try again.')
+      return true
+    }
+    const expired = productsStore.expiredAmong([...new Set(productIds)])
+    if (!expired.length) return false
+    let byId = known
+    if (!byId) {
+      const { data } = await supabase
+        .from('products').select('id, product_name, sku, batch_no, expiry_date').in('id', expired)
+      byId = new Map((data ?? []).map((p) => [p.id as number, p]))
+    }
+    issues.showIssues({
+      title: 'Expired stock on this transfer',
+      message: sourceIsMain
+        ? 'These have expired and cannot be sent to a branch. Remove them from the transfer:'
+        : 'These have expired and cannot go to another branch — send them back to the main warehouse instead:',
+      rows: expired.map((id) => issueRow(byId!.get(id) as any, id, 'Expired')),
+    })
+    return true
+  }
+
   const startRealtime = () => {
     if (realtimeChannel.value) return realtimeChannel.value
     realtimeStatus.value = 'subscribing'
@@ -380,6 +414,10 @@ export const useStockTransfersDataStore = defineStore('stockTransfersData', () =
       }
       if (priceCheck.rows.length) {
         reportUnpriced(priceCheck.rows)
+        loading.value = false
+        return { success: false }
+      }
+      if (await refuseExpiredToBranch(items.map(i => i.product_id), route.sourceId == null)) {
         loading.value = false
         return { success: false }
       }
@@ -622,6 +660,10 @@ export const useStockTransfersDataStore = defineStore('stockTransfersData', () =
       if (priceCheck.rows.length) {
         loading.value = false
         reportUnpriced(priceCheck.rows)
+        return { success: false }
+      }
+      if (await refuseExpiredToBranch(lines.map(l => l.product_id), draft.source_warehouse_id == null)) {
+        loading.value = false
         return { success: false }
       }
     }
@@ -1052,24 +1094,11 @@ export const useStockTransfersDataStore = defineStore('stockTransfersData', () =
       ? (productById.get(productId)?.current_stock as number | null | undefined) ?? 0
       : branchStock.get(productId) ?? 0)
 
-    // A branch must not pass expired stock to another branch, which would sell
-    // it. (Main → branch is unchanged here; a return to main may carry it.)
-    if (sourceId != null && !toMain) {
-      if (!(await productsStore.ensureExpiredProductIds())) {
-        loading.value = false
-        toast.error('Could not check product expiry. Nothing was approved — try again.')
-        return false
-      }
-      const expired = productsStore.expiredAmong([...needed.keys()])
-      if (expired.length) {
-        loading.value = false
-        issues.showIssues({
-          title: 'Expired stock on this transfer',
-          message: 'This transfer was not approved. These have expired and cannot go to another branch — send them back to the main warehouse instead:',
-          rows: expired.map((id) => issueRow(productById.get(id), id, 'Expired')),
-        })
-        return false
-      }
+    // Expired stock never goes to a branch (from main or another branch); only
+    // a return to main may carry it.
+    if (!toMain && await refuseExpiredToBranch([...needed.keys()], sourceId == null, productById)) {
+      loading.value = false
+      return false
     }
 
     // Every short line is reported at once, by name and batch — not the first
