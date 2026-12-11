@@ -1,10 +1,13 @@
+// oldChangeRequestPR store management
+
+import { parseProposedChanges, serializeProposedChanges } from '@/utils/changeRequests'
+import { computePurchaseBreakdown, computeSellingPrice } from '@/utils/computationHelpers'
+import { useAuthUserStore } from '@/stores/authUser'
+import { useToast } from 'vue-toastification'
+import { supabase } from '@/lib/supabase'
+import { defineStore } from 'pinia'
 import { computed, ref } from 'vue'
 import type { Ref } from 'vue'
-import { defineStore } from 'pinia'
-import { supabase } from '@/lib/supabase'
-import { useToast } from 'vue-toastification'
-import { useAuthUserStore } from '@/stores/authUser'
-import { parseProposedChanges } from '@/utils/changeRequests'
 
 const toast = useToast()
 
@@ -18,7 +21,7 @@ export type PRChangeRequestType = {
   id: number
   created_at: string
   transaction_id: number // FK to transactions.id (the PR)
-  request_type: 'undo_pr'
+  request_type: 'undo_pr' | 'edit_po_price'
   proposed_changes: PRProposedChange
   summary: string | null
   reason: string | null
@@ -36,7 +39,7 @@ export type ProposePRChangePayload = {
   transactionId: number
   fromTransactionNo?: string | null
   toTransactionNo?: string | null
-  requestType: 'undo_pr'
+  requestType: 'undo_pr' | 'edit_po_price'
   proposedChanges?: PRProposedChange
   summary?: string
   reason?: string
@@ -50,9 +53,6 @@ function mapRequestRow(row: any): PRChangeRequestType {
     created_at: row.created_at,
     transaction_id: row.transaction_id,
     request_type: row.request_type,
-    // proposed_changes is a TEXT column, so it comes back as a JSON string —
-    // parse it rather than casting (see parseProposedChanges' note). The PR
-    // undo flow doesn't currently write or read it, but the cast was wrong.
     proposed_changes: parseProposedChanges(row.proposed_changes) as PRProposedChange,
     summary: row.summary ?? null,
     reason: row.reason ?? null,
@@ -84,9 +84,17 @@ export const useChangeRequestPRStore = defineStore('changeRequestPR', () => {
     error.value = ''
   }
 
-  // ── Fetching ───────────────────────────────────────────────────────────
-  // Joined against transactions to stay scoped to PRs only, even though
-  // 'undo_pr' is the only request_type this store issues.
+  async function requireUser() {
+    const { user, error: authError } = await authStore.getCurrentUser()
+    if (authError || !user) {
+      toast.error('User not authenticated.')
+      loading.value = false
+      return null
+    }
+    return user
+  }
+
+  // Scoped to purchase requisitions and purchase orders.
   const fetchRequests = async (
     options: { status?: 'pending' | 'approved' | 'rejected' } = {},
   ) => {
@@ -96,7 +104,7 @@ export const useChangeRequestPRStore = defineStore('changeRequestPR', () => {
       let q = supabase
         .from('change_requests')
         .select('*, transactions!inner(transaction_type)')
-        .eq('transactions.transaction_type', 'purchase_requisition')
+        .in('transactions.transaction_type', ['purchase_requisition', 'purchase_order'])
         .order('created_at', { ascending: false })
       if (options.status) q = q.eq('status', options.status)
 
@@ -144,7 +152,7 @@ export const useChangeRequestPRStore = defineStore('changeRequestPR', () => {
       .from('change_requests')
       .select('transaction_id, transactions!inner(transaction_type)')
       .eq('status', 'pending')
-      .eq('transactions.transaction_type', 'purchase_requisition')
+      .in('transactions.transaction_type', ['purchase_requisition', 'purchase_order'])
     if (e) {
       handleError(e, 'Failed to fetch pending change requests')
       return []
@@ -159,10 +167,12 @@ export const useChangeRequestPRStore = defineStore('changeRequestPR', () => {
     userId: string,
     note?: string,
   ) {
+    const what = req.request_type === 'edit_po_price' ? 'Edit PO prices' : 'Undo_PR'
+    const label = `${what} ${txnLabel(req.from_transaction_no, req.transaction_id)}`
     const head =
       action === ACTION_REQUEST
-        ? `Change request #${req.id} — Undo_PR ${txnLabel(req.from_transaction_no, req.transaction_id)}`
-        : `${action === ACTION_APPROVE ? 'Approved' : 'Rejected'} change request #${req.id} — Undo_PR ${txnLabel(req.from_transaction_no, req.transaction_id)}`
+        ? `Change request #${req.id} — ${label}`
+        : `${action === ACTION_APPROVE ? 'Approved' : 'Rejected'} change request #${req.id} — ${label}`
     const tail = note ?? req.summary ?? req.reason ?? null
 
     const { error: e } = await supabase.from('logs').insert({
@@ -179,12 +189,8 @@ export const useChangeRequestPRStore = defineStore('changeRequestPR', () => {
   const proposeChange = async (payload: ProposePRChangePayload) => {
     loading.value = true
     clearError()
-    const { user, error: authError } = await authStore.getCurrentUser()
-    if (authError || !user) {
-      toast.error('User not authenticated.')
-      loading.value = false
-      return { success: false }
-    }
+    const user = await requireUser()
+    if (!user) return { success: false }
 
     if (await hasPendingRequest(payload.transactionId)) {
       toast.warning('There is already a pending change request for this purchase requisition.')
@@ -192,8 +198,7 @@ export const useChangeRequestPRStore = defineStore('changeRequestPR', () => {
       return { success: false }
     }
 
-    // Gate the PR so it can't be re-approved/re-edited while this request
-    // is pending.
+    // Gate the PR so it can't be re-approved/re-edited while pending.
     const { data: txnCheck } = await supabase
       .from('transactions')
       .select('id, status')
@@ -239,16 +244,89 @@ export const useChangeRequestPRStore = defineStore('changeRequestPR', () => {
     return { success: true, requestId: data.id }
   }
 
+  // Unlike proposeChange, this does NOT put the PO on 'change_request' hold.
+  const proposePriceChange = async (payload: {
+    transactionId: number
+    fromTransactionNo?: string | null
+    items: { id: number; name: string; from: number; to: number; fromUnit: string; toUnit: string }[]
+    summary: string
+    reason: string
+  }) => {
+    loading.value = true
+    clearError()
+
+    const user = await requireUser()
+    if (!user) return { success: false }
+
+    if (!payload.items.length) {
+      toast.warning('No price was changed.')
+      loading.value = false
+      return { success: false }
+    }
+
+    if (await hasPendingRequest(payload.transactionId)) {
+      toast.warning('There is already a pending change request for this purchase order.')
+      loading.value = false
+      return { success: false }
+    }
+
+    // One entry per changed item; __item_names carries product names for the approver table.
+    const changes: PRProposedChange = {}
+    const names: Record<string, string> = {}
+    for (const item of payload.items) {
+      // Only save what actually changed
+      if (Math.abs(item.to - item.from) > 0.0001) {
+        changes[`price_${item.id}`] = { from: item.from, to: item.to }
+      }
+      if (item.toUnit !== item.fromUnit) {
+        changes[`unit_${item.id}`] = { from: item.fromUnit, to: item.toUnit }
+      }
+      names[String(item.id)] = item.name
+    }
+
+    if (!Object.keys(changes).length) {
+      toast.warning('No price or unit was changed.')
+      loading.value = false
+      return { success: false }
+    }
+
+    changes.__item_names = { from: null, to: names }
+
+    const { data, error: insertError } = await supabase
+      .from('change_requests')
+      .insert({
+        transaction_id: payload.transactionId,
+        from_transaction_no: payload.fromTransactionNo ?? null,
+        request_type: 'edit_po_price',
+        summary: payload.summary,
+        reason: payload.reason,
+        proposed_changes: serializeProposedChanges(changes),
+        status: 'pending',
+        created_by: user.id,
+      })
+      .select('*')
+      .single()
+
+    if (insertError || !data) {
+      handleError(insertError, 'Failed to submit the price change request.')
+      toast.error(insertError?.message || 'Failed to submit the price change request.')
+      loading.value = false
+      return { success: false }
+    }
+
+    await logChangeEvent(ACTION_REQUEST, mapRequestRow(data), user.id)
+
+    toast.success('Price change submitted for approval.')
+    loading.value = false
+    return { success: true, requestId: data.id as number }
+  }
+
   // ── Reject ─────────────────────────────────────────────────────────────
   const rejectRequest = async (requestId: number, reason: string) => {
     loading.value = true
     clearError()
-    const { user, error: authError } = await authStore.getCurrentUser()
-    if (authError || !user) {
-      toast.error('User not authenticated.')
-      loading.value = false
-      return { success: false }
-    }
+    const user = await requireUser()
+    if (!user) return { success: false }
 
     const request = await fetchRequestById(requestId)
     if (!request || request.status !== 'pending') {
@@ -257,9 +335,8 @@ export const useChangeRequestPRStore = defineStore('changeRequestPR', () => {
       return { success: false }
     }
 
-    const note = reason || 'Rejected by approver.'
     const ok = await resolveRequest(requestId, user.id, ACTION_REJECT, {
-      note,
+      note: reason || 'Rejected by approver.',
       toTransactionNo: null,
     })
     if (!ok) {
@@ -267,9 +344,8 @@ export const useChangeRequestPRStore = defineStore('changeRequestPR', () => {
       return { success: false }
     }
 
-    // An 'undo_pr' request only ever gates an 'approved' PR, so a rejection
-    // reverts it back to 'approved' rather than stranding it on
-    // 'change_request'.
+    // Revert 'undo_pr' PRs back to 'approved' (rejection only gates 'approved' PRs).
+    if (request.request_type !== 'edit_po_price') {
     const { error: revertErr } = await supabase
       .from('transactions')
       .update({ status: 'approved', updated_at: new Date().toISOString() })
@@ -277,8 +353,9 @@ export const useChangeRequestPRStore = defineStore('changeRequestPR', () => {
       .eq('status', 'change_request')
     if (revertErr)
       console.warn('rejectRequest: failed to restore PR status:', revertErr.message)
+    }
 
-    await logChangeEvent(ACTION_REJECT, request, user.id, note)
+    await logChangeEvent(ACTION_REJECT, request, user.id, reason || 'Rejected by approver.')
     toast.success('Change request rejected.')
     await fetchRequests({ status: 'pending' })
     loading.value = false
@@ -289,12 +366,8 @@ export const useChangeRequestPRStore = defineStore('changeRequestPR', () => {
   const approveRequest = async (requestId: number) => {
     loading.value = true
     clearError()
-    const { user, error: authError } = await authStore.getCurrentUser()
-    if (authError || !user) {
-      toast.error('User not authenticated.')
-      loading.value = false
-      return { success: false }
-    }
+    const user = await requireUser()
+    if (!user) return { success: false }
 
     const request = await fetchRequestById(requestId)
     if (!request || request.status !== 'pending') {
@@ -303,7 +376,10 @@ export const useChangeRequestPRStore = defineStore('changeRequestPR', () => {
       return { success: false }
     }
 
-    const applied = await applyUndoPRChange(request)
+    const applied =
+      request.request_type === 'edit_po_price'
+        ? await applyPOPriceChange(request)
+        : await applyUndoPRChange(request)
     if (!applied.success) {
       toast.error(applied.error || 'Failed to apply the change; request left pending.')
       loading.value = false
@@ -314,13 +390,11 @@ export const useChangeRequestPRStore = defineStore('changeRequestPR', () => {
       note: 'Applied.',
       toTransactionNo: applied.resultRef ?? null,
     })
-    if (!wrote) {
-      toast.warning(
-        'Change applied, but recording the approval failed — the request may still show as pending.',
-      )
-    } else {
-      toast.success('Change request approved and applied.')
-    }
+    toast[wrote ? 'success' : 'warning'](
+      wrote
+        ? 'Change request approved and applied.'
+        : 'Change applied, but recording the approval failed — the request may still show as pending.',
+    )
     await logChangeEvent(ACTION_APPROVE, request, user.id, applied.resultRef ?? 'Applied.')
     await fetchRequests({ status: 'pending' })
     loading.value = false
@@ -355,6 +429,158 @@ export const useChangeRequestPRStore = defineStore('changeRequestPR', () => {
       return false
     }
     return true
+  }
+
+  // ── 'edit_po_price' apply logic ──────────────────────────────────────
+  async function applyPOPriceChange(request: PRChangeRequestType): Promise<ApplyResult> {
+    // 1. Read the edits (price_<item id> and unit_<item id>; skip the "__" keys)
+    const edits: { itemId: number; from: number; to: number }[] = []
+    const unitEdits: { itemId: number; from: string; to: string }[] = []
+    for (const [key, diff] of Object.entries(request.proposed_changes)) {
+      if (key.startsWith('price_')) edits.push({ itemId: Number(key.replace('price_', '')), from: Number(diff.from), to: Number(diff.to) })
+      if (key.startsWith('unit_')) unitEdits.push({ itemId: Number(key.replace('unit_', '')), from: String(diff.from), to: String(diff.to) })
+    }
+    if (!edits.length && !unitEdits.length) {
+      return { success: false, error: 'This request has no changes.' }
+    }
+
+    // 2. Load the PO and its charges
+    const { data: tx, error: txErr } = await supabase
+      .from('transactions')
+      .select(
+        'id, status, reference_no, purchase_discount_percent, purchase_tax_amount, purchase_shipping_amount',
+      )
+      .eq('id', request.transaction_id)
+      .maybeSingle()
+    if (txErr || !tx) return { success: false, error: 'Purchase order not found.' }
+
+    // A completed PO is never edited
+    if (tx.status === 'complete') {
+      return { success: false, error: 'This PO is already complete and can no longer be edited.' }
+    }
+
+    // 3. Load all the PO's lines
+    const { data: lines, error: linesErr } = await supabase
+      .from('transaction_items')
+      .select('id, product_id, qty_stock_in, unit_price, cost_price, line_total')
+      .eq('transaction_id', request.transaction_id)
+    if (linesErr || !lines) return { success: false, error: 'Failed to load the PO items.' }
+
+    // 4. Make sure each line still has the price the request was made from
+    for (const unitEdit of unitEdits) {
+      const line = lines.find((l) => l.id === unitEdit.itemId)
+      if (!line?.product_id) {
+        return { success: false, error: 'An item in this request has no product.' }
+      }
+
+      const { data: product } = await supabase
+        .from('products')
+        .select('id, product_name, brand, supplier_id, expiry_date, unit')
+        .eq('id', line.product_id)
+        .maybeSingle()
+      if (!product) return { success: false, error: 'A product in this request was not found.' }
+
+      if (product.unit !== unitEdit.from) return { success: false, error: 'An item unit changed after this request was made. Reject it and file a new one.' }
+
+      // Another batch with the same name, brand, supplier and expiry must not already use the new unit
+      const { data: sameName } = await supabase
+        .from('products')
+        .select('id, brand, supplier_id, expiry_date')
+        .eq('product_name', product.product_name)
+        .eq('unit', unitEdit.to)
+        .neq('id', product.id)
+      const duplicate = (sameName ?? []).find((p) => (p.brand ?? null) === (product.brand ?? null) && (p.supplier_id ?? null) === (product.supplier_id ?? null) && (p.expiry_date ?? null) === (product.expiry_date ?? null))
+      if (duplicate) return { success: false, error: `Another product batch already uses "${unitEdit.to}" for ${product.product_name}. Reject this request and use a different unit.` }
+    }
+
+    // Puts back the lines we already changed if something fails halfway
+    const changedLines: { id: number; unit_price: number; cost_price: number; line_total: number }[] = []
+    const restoreLines = async () => {
+      for (const old of changedLines) {
+        await supabase.from('transaction_items').update({ unit_price: old.unit_price, cost_price: old.cost_price, line_total: old.line_total }).eq('id', old.id)
+      }
+    }
+
+    // 5. Write the new prices
+    for (const edit of edits) {
+      const line = lines.find((l) => l.id === edit.itemId)!
+      const qty = Number(line.qty_stock_in) || 0
+      const { error: updateErr } = await supabase
+        .from('transaction_items')
+        .update({ unit_price: edit.to, cost_price: edit.to, line_total: qty * edit.to })
+        .eq('id', edit.itemId)
+      if (updateErr) {
+        await restoreLines()
+        return { success: false, error: updateErr.message }
+      }
+      changedLines.push({ id: line.id, unit_price: Number(line.unit_price), cost_price: Number(line.cost_price), line_total: Number(line.line_total) })
+    }
+
+    // 6. Recompute the PO totals (discount %, tax and shipping stay the same)
+    let netTotal = 0
+    for (const line of lines) {
+      const edit = edits.find((e) => e.itemId === line.id)
+      const price = edit ? edit.to : Number(line.unit_price)
+      netTotal += (Number(line.qty_stock_in) || 0) * price
+    }
+    const breakdown = computePurchaseBreakdown(netTotal, {
+      discount_percent: Number(tx.purchase_discount_percent) || 0,
+      tax_amount: Number(tx.purchase_tax_amount) || 0,
+      shipping_amount: Number(tx.purchase_shipping_amount) || 0,
+    })
+
+    const { error: totalErr } = await supabase
+      .from('transactions')
+      .update({
+        subtotal: breakdown.netTotal,
+        purchase_discount_percent: breakdown.discountPercent,
+        purchase_discount_amount: breakdown.discountAmount,
+        purchase_tax_amount: breakdown.taxAmount,
+        purchase_shipping_amount: breakdown.shippingAmount,
+        total_amount: breakdown.purchaseTotal,
+        updated_at: new Date().toISOString(),
+      })
+      .eq('id', request.transaction_id)
+    if (totalErr) {
+      await restoreLines()
+      return { success: false, error: totalErr.message }
+    }
+
+    // 7. Product cost/selling price follow the new unit price (circular-import safe).
+    try {
+      const { useProductsDataStore } = await import('@/stores/productsData')
+      await useProductsDataStore().syncPRSellingPrices([request.transaction_id])
+    } catch (err) {
+      console.warn('applyPOPriceChange: selling price sync failed:', err)
+    }
+
+    // 8. Set product row directly (cost, selling price, unit) — runs after sync.
+    const touchedItemIds = new Set([...edits.map((e) => e.itemId), ...unitEdits.map((e) => e.itemId)])
+    for (const itemId of touchedItemIds) {
+      const line = lines.find((l) => l.id === itemId)
+      if (!line?.product_id) continue
+
+      const priceEdit = edits.find((e) => e.itemId === itemId)
+      const unitEdit = unitEdits.find((e) => e.itemId === itemId)
+
+      const productChanges: { cost_price?: number; selling_price?: number; unit?: string } = {}
+      if (priceEdit) { productChanges.cost_price = priceEdit.to; const newSellingPrice = computeSellingPrice(priceEdit.to); if (newSellingPrice !== null) productChanges.selling_price = newSellingPrice }
+      if (unitEdit) productChanges.unit = unitEdit.to
+
+      const { data: updatedProducts, error: productErr } = await supabase
+        .from('products')
+        .update(productChanges)
+        .eq('id', line.product_id)
+        .select('id, cost_price, selling_price, unit')
+
+      if (productErr) console.warn('applyPOPriceChange: product update failed:', productErr.message)
+      else if (!updatedProducts?.length) {
+        console.warn('applyPOPriceChange: product', line.product_id, 'was NOT updated (0 rows).')
+        toast.warning('PO was updated, but a product could not be updated.')
+      } else console.log('applyPOPriceChange: product updated:', updatedProducts[0])
+    }
+
+    return { success: true, resultRef: tx.reference_no ?? undefined }
   }
 
   // ── 'undo_pr' apply logic ────────────────────────────────────────────
@@ -395,11 +621,8 @@ export const useChangeRequestPRStore = defineStore('changeRequestPR', () => {
       .from('change_requests')
       .update({ to_transaction_no: currentRefNo })
       .eq('id', request.id)
-    if (crUpdateErr)
-      console.warn(
-        'applyUndoPRChange: failed to update change_request to_transaction_no:',
-        crUpdateErr.message,
-      )
+    crUpdateErr &&
+      console.warn('applyUndoPRChange: failed to update change_request to_transaction_no:', crUpdateErr.message)
 
     return { success: true, resultRef: currentRefNo ?? undefined }
   }
@@ -408,12 +631,8 @@ export const useChangeRequestPRStore = defineStore('changeRequestPR', () => {
   const handleUnapprove = async (pr: { id: number; requisition_no: string; recent_transaction_no?: string | null; reference_no?: string | null }, reason?: string) => {
     loading.value = true
     clearError()
-    const { user, error: authError } = await authStore.getCurrentUser()
-    if (authError || !user) {
-      toast.error('User not authenticated.')
-      loading.value = false
-      return { success: false }
-    }
+    const user = await requireUser()
+    if (!user) return { success: false }
     const { error: updateErr } = await supabase
       .from('transactions')
       .update({ status: 'change_request', updated_at: new Date().toISOString() })
@@ -465,6 +684,7 @@ export const useChangeRequestPRStore = defineStore('changeRequestPR', () => {
     fetchRequestById,
     hasPendingRequest,
     fetchPendingTargetIds,
+    proposePriceChange,
     proposeChange,
     approveRequest,
     rejectRequest,

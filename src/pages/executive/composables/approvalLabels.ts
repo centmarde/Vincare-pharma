@@ -65,6 +65,7 @@ export function changeActionLabel(
   proposedChanges: Record<string, unknown> | null | undefined,
 ): string {
   if (requestType === 'undo_pr') return 'Unapprove PR'
+  if (requestType === 'edit_po_price') return 'Edit PO prices'
   const changes = proposedChanges ?? {}
   const isVoid = requestType === 'void'
   const verb = isVoid ? 'Void' : 'Edit'

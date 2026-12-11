@@ -19,16 +19,26 @@ defineProps<{
 
 <template>
   <v-table density="compact" class="po-table mb-6 border rounded-lg">
+    <colgroup>
+      <col class="col-number" />
+      <col class="col-description" />
+      <col class="col-price" />
+      <col class="col-total" />
+      <col class="col-sku" />
+      <col class="col-count" />
+      <col class="col-batch" />
+      <col class="col-expiry" />
+    </colgroup>
     <thead>
       <tr class="bg-blue-darken-3">
         <th class="text-white">ITEM #</th>
         <th class="text-white">DESCRIPTION</th>
         <th class="text-white text-right">UNIT PRICE</th>
         <th class="text-white text-right">TOTAL</th>
-        <th class="text-white text-center" style="width: 130px">SKU</th>
-        <th class="text-white text-center" style="width: 130px">ACTUAL COUNT</th>
-        <th class="text-white text-center" style="width: 130px">BATCH NO</th>
-        <th class="text-white text-center" style="width: 150px">EXPIRY</th>
+        <th class="text-white text-center">SKU</th>
+        <th class="text-white text-center">ACTUAL COUNT</th>
+        <th class="text-white text-center">BATCH NO</th>
+        <th class="text-white text-center">EXPIRY</th>
       </tr>
     </thead>
 
@@ -44,7 +54,7 @@ defineProps<{
         <td class="text-right">
           {{ formatCurrency((item.qty ?? 0) * (item.cost_per_unit ?? 0)) }}
         </td>
-        <td class="text-center" style="width: 130px">
+        <td class="text-center">
           <v-text-field
             v-if="skuEditMode && needsSkuInput(item)"
             v-model="item.sku"
@@ -53,7 +63,7 @@ defineProps<{
             hide-details
             placeholder="Enter SKU"
             autocomplete="off"
-            style="width: 120px"
+            class="po-input"
             :append-inner-icon="item.sku ? '' : 'mdi-dice-multiple'"
             :title="item.sku ? '' : 'Generate SKU'"
             @click:append-inner="onGenerateSku(item)"
@@ -69,7 +79,7 @@ defineProps<{
           </v-chip>
           <span v-else>{{ item.sku ?? '—' }}</span>
         </td>
-        <td class="text-center" style="width: 130px">
+        <td class="text-center">
           <v-text-field
             v-if="skuEditMode"
             v-model.number="item.actual_count_stock_in"
@@ -79,12 +89,11 @@ defineProps<{
             hide-details
             min="1"
             autocomplete="off"
-            class="input-number"
-            style="width: 120px"
+            class="input-number po-input"
           />
           <span v-else>{{ item.actual_count_stock_in ?? '—' }}</span>
         </td>
-        <td class="text-center" style="width: 130px">
+        <td class="text-center">
           <v-text-field
             v-if="skuEditMode"
             v-model="item.batch_no"
@@ -93,12 +102,12 @@ defineProps<{
             hide-details
             placeholder="Enter batch no"
             autocomplete="off"
-            style="width: 120px"
+            class="po-input"
           />
           <span v-else>{{ item.batch_no ?? '—' }}</span>
         </td>
-        <td class="text-center" style="width: 150px">
-          <ExpiryDateField v-if="skuEditMode" :item="item" width="140px" />
+        <td class="text-center">
+          <ExpiryDateField v-if="skuEditMode" :item="item" width="100%" />
           <span v-else>{{ formatExpiryMonthYear(item.expiry_date) }}</span>
         </td>
       </tr>
@@ -121,14 +130,40 @@ defineProps<{
 
 <style scoped>
 .po-table {
+  width: 100%;
+  max-width: 100%;
+}
+.po-table :deep(.v-table__wrapper) {
+  overflow-x: hidden;
+}
+.po-table :deep(table) {
+  width: 100%;
   table-layout: fixed;
+}
+.col-number { width: 5%; }
+.col-description { width: 25%; }
+.col-price { width: 10%; }
+.col-total { width: 10%; }
+.col-sku { width: 11%; }
+.col-count { width: 12%; }
+.col-batch { width: 13%; }
+.col-expiry { width: 14%; }
+.po-table th,
+.po-table td {
+  padding-left: 6px !important;
+  padding-right: 6px !important;
+  overflow-wrap: anywhere;
 }
 .po-table th {
   height: 38px !important;
 }
-.po-table th:nth-child(5),
-.po-table th:nth-child(6) {
-  width: 130px;
+.po-input {
+  width: 100%;
+  min-width: 0;
+  max-width: 110px;
+}
+.po-table :deep(.v-field) {
+  min-width: 0;
 }
 .input-number :deep(input[type="number"]) {
   -moz-appearance: textfield;
