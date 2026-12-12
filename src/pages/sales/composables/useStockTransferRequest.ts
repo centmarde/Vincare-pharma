@@ -1,8 +1,10 @@
-import { ref, computed } from 'vue'
+import { ref, computed, watch } from 'vue'
 import { storeToRefs } from 'pinia'
 import { useToast } from 'vue-toastification'
-import { useStockTransfersDataStore } from '@/stores/stockTransfersData'
-import type { StockTransferType } from '@/stores/stockTransfersData'
+import { transferDestination, useStockTransfersDataStore } from '@/stores/stockTransfersData'
+import type { StockTransferType, TransferRoute } from '@/stores/stockTransfersData'
+import { mainWarehouseName } from '@/stores/stockSourcingData'
+import type { StockLocationId } from '@/stores/stockSourcingData'
 import type { ProductPickerResult } from '@/stores/productsData'
 import { useWarehousesDataStore } from '@/stores/warehouseData'
 import type { WarehouseType } from '@/stores/warehouseData'
@@ -10,6 +12,22 @@ import { useFormDraft } from '@/composables/useFormDraft'
 import { useConfirmDialog } from '@/composables/useConfirmDialog'
 
 const toast = useToast()
+
+/**
+ * A picker value: a branch id, or 'main' for the main warehouse. Not null —
+ * in the store null MEANS main, while here null on the To picker means
+ * "not picked yet", and the two must not be confused.
+ */
+type LocationKey = number | 'main'
+const mainKey = 'main' as const
+
+function toLocationId(key: LocationKey): StockLocationId {
+  return key === mainKey ? null : key
+}
+
+function toKey(id: StockLocationId): LocationKey {
+  return id == null ? mainKey : id
+}
 
 type RequestLineItem = {
   product_id: number | null
@@ -30,7 +48,9 @@ export function useStockTransferRequest(onCreated: () => void) {
 
   // ─── State ────────────────────────────────────────────────────────
   const loading = ref(false)
-  const warehouseId = ref<number | null>(null)
+  // Where the stock comes from (main by default) and where it goes.
+  const fromKey = ref<LocationKey>(mainKey)
+  const destinationKey = ref<LocationKey | null>(null)
   const remarks = ref('')
   const items   = ref<RequestLineItem[]>([])
   // The saved draft being edited, or null for a brand-new request.
@@ -41,11 +61,11 @@ export function useStockTransferRequest(onCreated: () => void) {
   // Persist a draft so a reload / crash mid-entry doesn't wipe the request.
   const draft = useFormDraft({
     key: 'stock-transfer-request',
-    // v3: the destination moved from an outlet to a warehouse. Bumping discards
-    // older drafts rather than restoring one carrying a dead outletId.
-    version: 3,
-    refs: { warehouseId, remarks, items },
-    isEmpty: () => warehouseId.value == null && !remarks.value
+    // v4: a source was added beside the destination. Bumping discards older
+    // drafts rather than restoring one carrying a dead warehouseId.
+    version: 4,
+    refs: { fromKey, destinationKey, remarks, items },
+    isEmpty: () => fromKey.value === mainKey && destinationKey.value == null && !remarks.value
       && !items.value.some((i) => i.product_id != null),
     // Off while a SAVED draft is open: it already lives in the database, and
     // autosaving it here would restore it into the next NEW request — a second
@@ -54,11 +74,32 @@ export function useStockTransferRequest(onCreated: () => void) {
   })
 
   // ─── Computed ─────────────────────────────────────────────────────
-  // Destination is any warehouse. No is_active filter -- `warehouses` has no
-  // such column (schema finalised), unlike the outlets table this replaced.
-  const warehouseOptions = computed(() =>
-    warehouses.value.map((w: WarehouseType) => ({ title: w.name, value: w.id })),
+  // Any warehouse, main first. No is_active filter -- `warehouses` has no such
+  // column (schema finalised), unlike the outlets table this replaced.
+  const branchOptions = computed(() =>
+    warehouses.value.map((w: WarehouseType) => ({ title: w.name, value: w.id as LocationKey })),
   )
+  const fromOptions = computed(() => [{ title: mainWarehouseName, value: mainKey as LocationKey }, ...branchOptions.value])
+  // Never the source itself; main only when the stock comes from a branch.
+  const destinationOptions = computed(() => [
+    ...(fromKey.value === mainKey ? [] : [{ title: mainWarehouseName, value: mainKey as LocationKey }]),
+    ...branchOptions.value.filter((o) => o.value !== fromKey.value),
+  ])
+  const isReturnToMain = computed(() => fromKey.value !== mainKey && destinationKey.value === mainKey)
+
+  // Keep the pair valid when the source changes. From a branch the destination
+  // defaults to main — the store reads a blank destination from a branch as
+  // main, so the form shows it that way too.
+  watch(fromKey, (from) => {
+    if (destinationKey.value === from) destinationKey.value = null
+    if (from === mainKey && destinationKey.value === mainKey) destinationKey.value = null
+    if (from !== mainKey && destinationKey.value == null) destinationKey.value = mainKey
+  })
+
+  function route(): TransferRoute | null {
+    if (destinationKey.value == null) return null
+    return { sourceId: toLocationId(fromKey.value), destinationId: toLocationId(destinationKey.value) }
+  }
 
   const validItems = computed(() =>
     items.value.filter(i => i.product_id != null && i.requested_qty > 0)
@@ -98,8 +139,9 @@ export function useStockTransferRequest(onCreated: () => void) {
     // One action at a time: a second click while one is in flight would save,
     // submit or delete twice.
     if (loading.value) return
-    if (!warehouseId.value) {
-      toast.warning('Please select a destination warehouse.')
+    const picked = route()
+    if (!picked) {
+      toast.warning('Please select where the stock goes.')
       return
     }
     if (!validItems.value.length) {
@@ -113,13 +155,13 @@ export function useStockTransferRequest(onCreated: () => void) {
       // A draft is saved first so what goes for approval is exactly what is on
       // screen, then submitted — which mints its ST number.
       const saved = await transfersStore.saveTransferDraft(
-        { draftId: draftId.value, warehouseId: warehouseId.value, items: lineInputs(), remarks: remarks.value },
+        { draftId: draftId.value, ...picked, items: lineInputs(), remarks: remarks.value },
         { silent: true },
       )
       success = saved.success && (await transfersStore.submitTransferDraft(draftId.value)).success
     } else {
       success = (await transfersStore.createTransferRequest(
-        warehouseId.value, lineInputs(), remarks.value || undefined,
+        picked, lineInputs(), remarks.value || undefined,
       )).success
     }
     loading.value = false
@@ -127,7 +169,7 @@ export function useStockTransferRequest(onCreated: () => void) {
   }
 
   // ─── Drafts ───────────────────────────────────────────────────────
-  /** Save without sending for approval. The warehouse may still be blank. */
+  /** Save without sending for approval. The destination may still be blank. */
   async function saveAsDraft() {
     if (loading.value) return
     if (!validItems.value.length) {
@@ -136,7 +178,11 @@ export function useStockTransferRequest(onCreated: () => void) {
     }
     loading.value = true
     const result = await transfersStore.saveTransferDraft({
-      draftId: draftId.value, warehouseId: warehouseId.value, items: lineInputs(), remarks: remarks.value,
+      draftId: draftId.value,
+      sourceId: toLocationId(fromKey.value),
+      destinationId: destinationKey.value == null ? undefined : toLocationId(destinationKey.value),
+      items: lineInputs(),
+      remarks: remarks.value,
     })
     loading.value = false
     if (result.success) finish()
@@ -157,7 +203,9 @@ export function useStockTransferRequest(onCreated: () => void) {
   /** Open a saved draft in the form, lines and all. */
   function loadDraft(transfer: StockTransferType) {
     draftId.value = transfer.id
-    warehouseId.value = transfer.warehouse_id
+    fromKey.value = toKey(transfer.source_warehouse_id)
+    const destination = transferDestination(transfer)
+    destinationKey.value = destination === undefined ? null : toKey(destination)
     remarks.value = transfer.remarks ?? ''
     items.value = (transfer.stock_transfer_items ?? []).map((line) => ({
       product_id: line.product_id,
@@ -172,7 +220,8 @@ export function useStockTransferRequest(onCreated: () => void) {
   // ─── Reset ────────────────────────────────────────────────────────
   function reset() {
     draftId.value = null
-    warehouseId.value = null
+    fromKey.value = mainKey
+    destinationKey.value = null
     remarks.value = ''
     items.value = []
     addItem()
@@ -193,8 +242,8 @@ export function useStockTransferRequest(onCreated: () => void) {
   }
 
   return {
-    loading, warehouseId, remarks, items, isEditingDraft,
-    warehouseOptions, validItems,
+    loading, fromKey, destinationKey, remarks, items, isEditingDraft,
+    fromOptions, destinationOptions, isReturnToMain, validItems,
     addItem, removeItem, applyPickedProduct, handleSubmit, saveAsDraft, discardDraft, reset, init,
   }
 }

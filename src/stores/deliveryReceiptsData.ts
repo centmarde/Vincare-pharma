@@ -46,7 +46,18 @@ export type CreateDeliveryReceiptPayload = {
   customerId: number | null
   poNo: string | null
   receivedBy: string | null
-  lines: { product_id: number | null; qty: number; unit_price: number | null }[]
+  /**
+   * `order_item_id`: the order line (transaction_items.id) the receipt line
+   * delivers, so the ledger takes that line's own cost — an order can carry
+   * the same product on two lines with different costs.
+   */
+  lines: { product_id: number | null; qty: number; unit_price: number | null; order_item_id?: number | null }[]
+  /**
+   * 'YYYY-MM-DD' when the goods went out on an earlier day (a paper DR being
+   * entered late). Omitted for today, so today's receipt keeps its real time.
+   * The ledger books an In-House delivery on this date.
+   */
+  deliveredOn?: string | null
 }
 
 const SELECT_DR =
@@ -155,6 +166,7 @@ export const useDeliveryReceiptsDataStore = defineStore('deliveryReceiptsData', 
         po_no: payload.poNo,
         received_by: payload.receivedBy,
         created_by: userId,
+        ...(payload.deliveredOn ? { created_at: payload.deliveredOn } : {}),
       })
       .select('id')
       .single()
@@ -171,11 +183,19 @@ export const useDeliveryReceiptsDataStore = defineStore('deliveryReceiptsData', 
         unit_price: l.unit_price,
         // To the centavo, like the order's own lines — the SOA sums these.
         line_total: roundPeso((l.unit_price ?? 0) * l.qty),
+        ...(l.order_item_id != null ? { order_item_id: l.order_item_id } : {}),
       }))
     // Lines failing used to be a console warning while the receipt reported
     // success — leaving a numbered DR with nothing on it. Remove the header and
     // fail, so the caller can undo the delivery it was recording.
-    const { error: linesError } = await supabase.from('delivery_receipt_items').insert(rows)
+    let { error: linesError } = await supabase.from('delivery_receipt_items').insert(rows)
+    // The order_item_id column comes with schema 20261209; until it is added,
+    // save the lines without it rather than refuse the delivery.
+    if (linesError && /order_item_id/.test(linesError.message ?? '')) {
+      console.warn('createDeliveryReceipt: order_item_id column missing, saving lines without it')
+      ;({ error: linesError } = await supabase.from('delivery_receipt_items')
+        .insert(rows.map(({ order_item_id: _omit, ...rest }) => rest)))
+    }
     if (linesError) {
       await supabase.from('delivery_receipts').delete().eq('id', dr.id)
       handleError(linesError, 'Failed to save the delivery receipt lines.')

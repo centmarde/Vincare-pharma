@@ -12,7 +12,7 @@ import type { ProductPickerResult } from '@/stores/productsData'
 import ProductPickerDialog from '@/components/products/ProductPicker.vue'
 import type { CollectionType } from '@/stores/ethicalData'
 import { chequeLabel, collectionMethodLabel, collectionPaymentMethodOptions, isCreditSettlement } from '@/utils/paymentMethods'
-import { collectionVoidSummary } from '@/composables/collectionEntry'
+import { collectionVoidSummary, todayISO } from '@/composables/collectionEntry'
 import CollectionPaymentFields from '@/components/collections/CollectionPaymentFields.vue'
 import { formatCurrency, formatDatePR_ISO, formatExpiryLabel, tidyNegotiationNote } from '@/utils/helpers'
 
@@ -29,12 +29,12 @@ const {
   loading, rounds, shortfall, payments, lineEdits, lineCostEdits, lineProductNames,
   lineBatchNos, lineExpiryDates, offerNote, deliverQtys, markQtyEdited,
   lineQtyEdits, newLines, hasUnsavedLineChanges, isRemoved, removeItem, restoreItem, addNewLine, removeNewLine, applyPickedProductToNewLine,
-  receivedBy, issuedReceipt,
+  receivedBy, deliveredOn, orderDay, deliveryDateError, deliveryBackdated, issuedReceipt,
   payAmount, payMethod, payChequeBank, payChequeNo, payChequeDate, payReference, payRemarks,
   payDiscount, payPaidOn, payProblem,
   requestedAt, requestNote,
   draftPrintDocument,
-  items, isNegotiating, isAwaitingStock, isReady, isDelivered, isPartiallyPaid, isPaid, canRecordPayment, canDeliver,
+  items, isNegotiating, isAwaitingStock, isReady, isDelivered, isPartiallyPaid, isPaid, canRecordPayment, canDeliver, allLinesDelivered,
   shortDatedBatches, shortDatedRequest, shortDatedNote, requestShortDatedApproval,
   proposedTotal, proposedCost, lineTotal, newLineTotal, ratioLabel, ratioClass, profitLabel, marginLabel, deliveredPct, remaining, balance, paidPct,
   payCashAccountId, cashAccountOptions,
@@ -502,13 +502,34 @@ const productName = (id: number | null) =>
               </tbody>
             </v-table>
 
-            <div v-if="canDeliver" class="mt-3">
+            <v-alert v-if="allLinesDelivered" type="info" variant="tonal" density="compact" class="mt-3 text-body-2">
+              Every line is delivered, but the order is still open.
+              <template #append>
+                <v-btn size="small" color="teal" variant="flat" class="text-none" :loading="loading" @click="recheck">Mark as delivered</v-btn>
+              </template>
+            </v-alert>
+            <div v-if="canDeliver && !allLinesDelivered" class="mt-3">
               <v-row dense align="center" justify="end">
-                <v-col cols="12" sm="6">
+                <v-col cols="12" sm="3">
+                  <v-text-field
+                    v-model="deliveredOn"
+                    label="Delivery date *"
+                    type="date"
+                    :min="orderDay"
+                    :max="todayISO()"
+                    variant="outlined"
+                    density="compact"
+                    :error-messages="deliveryDateError ?? undefined"
+                    :hint="deliveryBackdated ? 'Back-dated — the DR and the sale are dated this day.' : undefined"
+                    :persistent-hint="deliveryBackdated"
+                    :hide-details="!deliveryDateError && !deliveryBackdated"
+                  />
+                </v-col>
+                <v-col cols="12" sm="5">
                   <v-text-field v-model="receivedBy" label="Received by (consignee)" placeholder="Printed name on the DR" variant="outlined" density="compact" hide-details />
                 </v-col>
                 <v-col cols="12" sm="auto" class="d-flex justify-end">
-                  <v-btn color="teal" size="small" class="text-none font-weight-bold" elevation="0" :loading="loading" @click="deliver">Record Delivery &amp; Issue DR</v-btn>
+                  <v-btn color="teal" size="small" class="text-none font-weight-bold" elevation="0" :loading="loading" :disabled="!!deliveryDateError || !deliveredOn" @click="deliver">Record Delivery &amp; Issue DR</v-btn>
                 </v-col>
               </v-row>
             </div>

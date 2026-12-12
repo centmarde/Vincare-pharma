@@ -11,7 +11,13 @@ import type { ChangeRequestType, Diff } from './types'
 export function stripReservedKeys(changes: ProposedChange): ProposedChange {
   const out: ProposedChange = {}
   for (const [k, v] of Object.entries(changes)) {
-    if (k !== prevStatusKey && k !== collectionIdKey && k !== openingReceivableKey) out[k] = v
+    if (k === prevStatusKey || k === collectionIdKey || k === openingReceivableKey) continue
+    // A diff with no new value is not a change. The dialog once filed fields
+    // whose value had gone undefined; stored as JSON they kept only `from`,
+    // and an "amount" with no `to` sent a reference-number fix down the
+    // void + re-record path (change request #263).
+    if (!v || typeof v !== 'object' || !('to' in v) || (v as { to?: unknown }).to === undefined) continue
+    out[k] = v
   }
   return out
 }

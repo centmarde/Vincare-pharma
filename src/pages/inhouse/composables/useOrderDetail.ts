@@ -13,7 +13,8 @@ import { govtShelfLife } from '@/utils/qualification'
 import { useFinanceDataStore } from '@/stores/financeData'
 import { useAuthUserStore } from '@/stores/authUser'
 import { useConfirmDialog } from '@/composables/useConfirmDialog'
-import { formatCurrency } from '@/utils/helpers'
+import { formatCurrency, toLocalISODate } from '@/utils/helpers'
+import { documentDateProblem } from '@/utils/documentDate'
 import { roundPeso } from '@/stores/shared/collectionSettlement'
 import { chequeLabel, collectionMethodLabel } from '@/utils/paymentMethods'
 import { discountFailedMessage, recordSettlement, settlementProblem, settlementSummary, todayISO } from '@/composables/collectionEntry'
@@ -106,6 +107,9 @@ export function useOrderDetail(order: () => InhouseOrderType | null, onChanged: 
   const editedQtys = new Set<number>()
   function markQtyEdited(itemId: number) { editedQtys.add(itemId) }
   const receivedBy = ref('')
+  // When the goods went out: today, or the date on a paper DR entered late.
+  // The sale books on it.
+  const deliveredOn = ref(todayISO())
   // set after a successful delivery so the parent can pop the printable DR
   const issuedReceipt = ref<DeliveryReceiptType | null>(null)
   // payment panel: government POs are often paid in tranches, not lump-sum
@@ -126,6 +130,14 @@ export function useOrderDetail(order: () => InhouseOrderType | null, onChanged: 
 
   const items = computed(() => order()?.items ?? [])
   const status = computed(() => order()?.status ?? '')
+  /** The earliest a delivery can be dated: the day the order was placed. */
+  const orderDay = computed(() => {
+    const at = order()?.created_at
+    return at ? toLocalISODate(new Date(at)) : undefined
+  })
+  const deliveryDateError = computed(() => documentDateProblem(deliveredOn.value, 'delivery date',
+    { at: order()?.created_at, what: 'order date' }))
+  const deliveryBackdated = computed(() => !!deliveredOn.value && deliveredOn.value !== todayISO())
   const isNegotiating = computed(() => status.value === 'negotiating')
   const isAwaitingStock = computed(() => status.value === 'awaiting_stock')
   const isReady = computed(() => status.value === 'ready')
@@ -134,6 +146,13 @@ export function useOrderDetail(order: () => InhouseOrderType | null, onChanged: 
   const isPaid = computed(() => status.value === 'paid')
   /** Agreed and not complete: what is on hand can go out now, the rest later. */
   const canDeliver = computed(() => isReady.value || isAwaitingStock.value)
+  /**
+   * Still open, yet every line is fully delivered — left that way when the
+   * last delivery couldn't re-read its lines. recheck() then closes it as
+   * delivered (inhouseData.recheckStock).
+   */
+  const allLinesDelivered = computed(() =>
+    canDeliver.value && items.value.length > 0 && items.value.every((i) => (i.delivered_qty ?? 0) >= i.qty))
   // Payment can be recorded once delivery is complete, and again for each
   // further tranche while a balance remains.
   const canRecordPayment = computed(() => isDelivered.value || isPartiallyPaid.value)
@@ -201,7 +220,11 @@ export function useOrderDetail(order: () => InhouseOrderType | null, onChanged: 
   }
 
   // (Re)seed local inputs whenever the order changes.
-  watch(order, (o) => {
+  watch(order, (o, previous) => {
+    // The delivery date survives a refresh of the SAME order (Re-check stock
+    // reloads it): resetting it to today there would book a back-dated paper
+    // DR in the wrong month. A different order starts from today again.
+    if (o?.id !== previous?.id) deliveredOn.value = todayISO()
     rounds.value = []
     shortfall.value = []
     payments.value = []
@@ -330,15 +353,24 @@ export function useOrderDetail(order: () => InhouseOrderType | null, onChanged: 
    * Which of this order’s lines are short-dated, and whether an approval
    * already exists for them.
    *
-   * Read-only — EXPIRED lines are excluded because no approval can make
+   * Judged on the delivery date being entered, the same day deliver() checks
+   * against: a paper DR entered late can need approval for a batch that has
+   * expired since, and hiding the request would leave it undeliverable.
+   * EXPIRED (on that day) lines are excluded because no approval can make
    * expired goods deliverable, so offering to request one would be a lie.
    */
-  async function loadShortDated(id: number) {
-    const o = order()
-    const lines = o?.items ?? []
-    shortDatedBatches.value = lines
+  function shortDatedAsOf(): Date {
+    // An invalid or out-of-range date is refused at delivery anyway; until it
+    // is fixed, judge against today.
+    return deliveredOn.value && !deliveryDateError.value
+      ? new Date(`${deliveredOn.value.slice(0, 10)}T00:00:00`)
+      : new Date()
+  }
+  function shortDatedLines(): ShortDatedBatch[] {
+    const asOf = shortDatedAsOf()
+    return (order()?.items ?? [])
       .filter((li: any) => {
-        const shelf = govtShelfLife(li.product?.expiry_date ?? null)
+        const shelf = govtShelfLife(li.product?.expiry_date ?? null, asOf)
         return !shelf.ok && shelf.reason === 'short_dated'
       })
       .map((li: any) => ({
@@ -347,8 +379,18 @@ export function useOrderDetail(order: () => InhouseOrderType | null, onChanged: 
         batch_no: li.product?.batch_no ?? null,
         expiry_date: li.product?.expiry_date ?? null,
       }))
+  }
+  async function loadShortDated(id: number) {
+    shortDatedBatches.value = shortDatedLines()
     shortDatedRequest.value = await shortDatedStore.requestFor(id)
   }
+  // A different delivery date can change which lines need approval.
+  watch(deliveredOn, () => {
+    const o = order()
+    if (o && (o.status === 'awaiting_stock' || o.status === 'ready' || o.status === 'delivered')) {
+      shortDatedBatches.value = shortDatedLines()
+    }
+  })
 
   async function requestShortDatedApproval() {
     const o = order(); if (!o) return
@@ -517,13 +559,22 @@ export function useOrderDetail(order: () => InhouseOrderType | null, onChanged: 
       .filter((l) => l.qty > 0)
     if (!lines.length) return
     loading.value = true
-    const result = await store.deliver(o.id, lines, { receivedBy: receivedBy.value || undefined })
+    const result = await store.deliver(o.id, lines, {
+      receivedBy: receivedBy.value || undefined,
+      deliveredOn: deliveredOn.value || undefined,
+    })
     if (result.success && result.drId) {
       // Pull the freshly-issued DR so the parent dialog can print it.
       issuedReceipt.value = await drStore.fetchDeliveryReceiptById(result.drId)
     }
     loading.value = false
-    if (result.success) onChanged()
+    if (result.success) {
+      // That date belonged to the DR just issued; the next one starts at today.
+      // Only while that order is still the one open: if staff moved to another
+      // order during the save, the date on screen is theirs, not this DR's.
+      if (order()?.id === o.id) deliveredOn.value = todayISO()
+      onChanged()
+    }
   }
 
   const payInput = computed(() => ({
@@ -606,14 +657,14 @@ export function useOrderDetail(order: () => InhouseOrderType | null, onChanged: 
     loading, rounds, shortfall, payments, lineEdits, lineProductEdits, lineCostEdits, lineProductNames,
     lineBatchNos, lineExpiryDates, offerNote, deliverQtys, markQtyEdited,
     lineQtyEdits, newLines, hasUnsavedLineChanges, isRemoved, removeItem, restoreItem, addNewLine, removeNewLine, applyPickedProductToNewLine,
-    receivedBy, issuedReceipt,
+    receivedBy, deliveredOn, orderDay, deliveryDateError, deliveryBackdated, issuedReceipt,
     payAmount, payMethod, payReference, payRemarks, payCashAccountId, cashAccountOptions,
     payDiscount, payPaidOn, payProblem,
     payChequeBank, payChequeNo, payChequeDate,
     requestedAt, requestNote,
     shortDatedBatches, shortDatedRequest, shortDatedNote,
     loadShortDated, requestShortDatedApproval,
-    items, status, isNegotiating, isAwaitingStock, isReady, isDelivered, isPartiallyPaid, isPaid, canRecordPayment, canDeliver,
+    items, status, isNegotiating, isAwaitingStock, isReady, isDelivered, isPartiallyPaid, isPaid, canRecordPayment, canDeliver, allLinesDelivered,
     proposedTotal, proposedCost, proposedRatio, lineTotal, newLineTotal, ratioLabel, ratioClass, profitLabel, marginLabel, deliveredPct, remaining, balance, paidPct,
     applyPickedProduct, recordCounter, recheck, deliver, recordPayment, notifyPurchasing,
     termsRequest, termsPending, lockPending, unlockPending, lockRejected, unlockRejected, canRequestUnlock,

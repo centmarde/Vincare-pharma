@@ -353,6 +353,8 @@ export async function approveRequest(requestId: number) {
   } else {
     toast.success('Change request approved and applied.')
   }
+  // Applied, but something needs a person (e.g. a cash card left un-reduced).
+  if (applied.warning) toast.warning(applied.warning, { timeout: 15000 })
   await logChangeEvent(ACTION_APPROVE, request, user.id, applied.resultRef ?? 'Applied.')
   await fetchRequests({ ...lastFetchOptions, status: 'pending' })
   loading.value = false

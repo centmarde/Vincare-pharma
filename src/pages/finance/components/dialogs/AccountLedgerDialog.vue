@@ -27,6 +27,7 @@ const rows = computed(() => [...props.lines].reverse())
 
 const referenceLabels: Record<string, string> = {
   sales_invoice: 'Sales Invoice',
+  delivery_receipt: 'Delivery Receipt',
   sales_return: 'Sales Return',
   goods_return: 'Customer Return',
   payment: 'Payment',

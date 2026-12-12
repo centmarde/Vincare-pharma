@@ -2,6 +2,7 @@
 // the (experimental) stock reconciliation replay.
 
 import { supabase } from '@/lib/supabase'
+import { fetchAllRows } from '@/stores/shared/paging'
 import { commissionLiabilityFlagDays, stockReconCacheMs } from './types'
 import type { CommissionLiabilityRow, RemittanceDiscrepancyRow, StockReconRow } from './types'
 import {
@@ -13,6 +14,15 @@ import {
   handleError,
   clearError,
 } from './state'
+
+/** fetchAllRows in the { data, error } shape of a single Supabase read. */
+async function allRows<T = any>(build: Parameters<typeof fetchAllRows<T>>[0]): Promise<{ data: T[] | null; error: unknown }> {
+  try {
+    return { data: await fetchAllRows<T>(build), error: null }
+  } catch (error) {
+    return { data: null, error }
+  }
+}
 
 export async function fetchRemittanceDiscrepancies(options: { threshold?: number } = {}) {
   loading.value = true
@@ -142,16 +152,19 @@ export async function fetchStockReconciliation(options: { forceRefresh?: boolean
     // Line values now live directly on transaction_items: inbound qty is
     // qty_stock_in, outbound qty is qty_stock_out, and the actual moved-out
     // count (transfer received / inhouse delivered) is actual_count_stock_out.
+    // Every read paged: products (2,894) and order lines (4,891) are past the
+    // 1,000 rows one response returns, and the cut-off is silent — products
+    // beyond it simply went unchecked, and their movements uncounted.
     const [stockInRes, transferRes, saleRes, ethicalRes, inhouseRes, warehouseRes, outletRes, voidedPsdRes, outletsRes] = await Promise.all([
-      supabase.from('transaction_items').select('product_id, qty_stock_in, transaction:transaction_id!inner(transaction_type)').eq('transaction.transaction_type', 'stock_in'),
-      supabase.from('transaction_items').select('product_id, qty_stock_out, actual_count_stock_out, transaction:transaction_id!inner(transaction_type, status, outlet_id)').eq('transaction.transaction_type', 'stock_transfer'),
-      supabase.from('transaction_items').select('product_id, transaction_id, qty_stock_out, transaction:transaction_id!inner(transaction_type, status, outlet_id)').eq('transaction.transaction_type', 'sale'),
-      supabase.from('transaction_items').select('product_id, actual_count_stock_out, transaction:transaction_id!inner(transaction_type, status, warehouse_id)').eq('transaction.transaction_type', 'ethical_order'),
-      supabase.from('transaction_items').select('product_id, actual_count_stock_out, transaction:transaction_id!inner(transaction_type)').eq('transaction.transaction_type', 'inhouse_order'),
-      supabase.from('products').select('id, product_name, current_stock'),
-      supabase.from('outlet_stock').select('product_id, outlet, quantity, product:product_id(product_name)'),
-      supabase.from('pos_sale_details').select('transaction_id').not('voided_at', 'is', null),
-      supabase.from('outlets').select('id, code'),
+      allRows(() => supabase.from('transaction_items').select('id, product_id, qty_stock_in, transaction:transaction_id!inner(transaction_type)').eq('transaction.transaction_type', 'stock_in').order('id', { ascending: true })),
+      allRows(() => supabase.from('transaction_items').select('id, product_id, qty_stock_out, actual_count_stock_out, transaction:transaction_id!inner(transaction_type, status, outlet_id, warehouse_id, source_warehouse_id)').eq('transaction.transaction_type', 'stock_transfer').order('id', { ascending: true })),
+      allRows(() => supabase.from('transaction_items').select('id, product_id, transaction_id, qty_stock_out, transaction:transaction_id!inner(transaction_type, status, outlet_id)').eq('transaction.transaction_type', 'sale').order('id', { ascending: true })),
+      allRows(() => supabase.from('transaction_items').select('id, product_id, actual_count_stock_out, transaction:transaction_id!inner(transaction_type, status, warehouse_id)').eq('transaction.transaction_type', 'ethical_order').order('id', { ascending: true })),
+      allRows(() => supabase.from('transaction_items').select('id, product_id, actual_count_stock_out, transaction:transaction_id!inner(transaction_type)').eq('transaction.transaction_type', 'inhouse_order').order('id', { ascending: true })),
+      allRows(() => supabase.from('products').select('id, product_name, current_stock').order('id', { ascending: true })),
+      allRows(() => supabase.from('outlet_stock').select('id, product_id, outlet, quantity, product:product_id(product_name)').order('id', { ascending: true })),
+      allRows(() => supabase.from('pos_sale_details').select('id, transaction_id').not('voided_at', 'is', null).order('id', { ascending: true })),
+      allRows(() => supabase.from('outlets').select('id, code').order('id', { ascending: true })),
     ])
     for (const res of [stockInRes, transferRes, saleRes, ethicalRes, inhouseRes, warehouseRes, outletRes, voidedPsdRes, outletsRes]) {
       if (res.error) throw res.error
@@ -176,7 +189,16 @@ export async function fetchStockReconciliation(options: { forceRefresh?: boolean
     for (const r of (transferRes.data || []) as any[]) {
       const t = r.transaction
       if (!t || !['approved', 'completed'].includes(t.status)) continue
-      if (r.product_id != null) bump(expectedWarehouse, r.product_id, -(r.qty_stock_out ?? 0))
+      // Only movements in or out of MAIN count here: a transfer leaves main
+      // when approved (source null = main), and a return comes back to main
+      // line by line as each is received (from a branch with no destination
+      // branch) — a set actual_count_stock_out means that line's stock already
+      // landed, even while the transfer itself is still 'approved' after a
+      // receipt that stopped partway. Branch to branch never touches main.
+      const fromMain = t.source_warehouse_id == null
+      const toMain = !fromMain && t.warehouse_id == null
+      if (r.product_id != null && fromMain) bump(expectedWarehouse, r.product_id, -(r.qty_stock_out ?? 0))
+      if (r.product_id != null && toMain && r.actual_count_stock_out != null) bump(expectedWarehouse, r.product_id, r.actual_count_stock_out)
       const code = outletCodeById.get(t.outlet_id)
       if (t.status === 'completed' && r.product_id != null && (code === 'EXELMED' || code === 'ETHICAL')) {
         bump(expectedOutlet[code as 'EXELMED' | 'ETHICAL'], r.product_id, r.actual_count_stock_out ?? 0)

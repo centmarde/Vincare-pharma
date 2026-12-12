@@ -9,6 +9,7 @@ import ChangeRequestDialog from '@/components/changeRequests/dialogs/ChangeReque
 import { useChangeRequestFiling } from '@/composables/useChangeRequestFiling'
 import { useChangeRequestsDataStore } from '@/stores/changeRequestsData'
 import { formatCurrency, formatDatePR_ISO } from '@/utils/helpers'
+import { formatDocumentDate } from '@/utils/documentDate'
 import { chequeLabel, collectionMethodLabel, collectionPaymentMethodOptions, isCreditSettlement } from '@/utils/paymentMethods'
 import { collectionVoidSummary } from '@/composables/collectionEntry'
 import CollectionPaymentFields from '@/components/collections/CollectionPaymentFields.vue'
@@ -135,6 +136,14 @@ watch(
           </v-col>
           <v-col cols="12" sm="6" md="4">
             <div class="text-body-2">Medical Sales Representative: <strong>{{ order.agent?.name }}</strong></div>
+          </v-col>
+          <v-col cols="12" sm="6" md="4">
+            <div class="text-body-2">
+              Invoice Date:
+              <strong v-if="order.invoice_date">{{ formatDocumentDate(order.invoice_date) }}</strong>
+              <span v-if="order.invoice_date && order.status === 'draft'" class="text-caption text-medium-emphasis"> (on approval)</span>
+              <span v-if="!order.invoice_date" class="text-medium-emphasis font-italic">not invoiced yet</span>
+            </div>
           </v-col>
           <v-col cols="12" sm="6" md="4">
             <div class="text-body-2">Due Date: <strong :class="{ 'text-error': isOverdue }">{{ order.due_date ? new Date(order.due_date).toLocaleDateString() : '—' }}</strong></div>

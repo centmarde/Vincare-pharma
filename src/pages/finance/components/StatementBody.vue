@@ -226,17 +226,21 @@ function rowClass(row: StatementRow) {
 }
 
 /* ── Row kinds ──────────────────────────────────────────────── */
+/* Faded with the TEXT colour, never `opacity`: opacity fades the whole cell,
+   background included, and the sticky label column's background is what hides
+   the month figures scrolling underneath it — at 0.9 they showed through the
+   line names. */
 .is-section .stmt-label {
   font-size: 0.72rem;
   font-weight: 700;
   letter-spacing: 0.11em;
   text-transform: uppercase;
-  opacity: 0.65;
+  color: rgba(var(--v-theme-on-surface), 0.65);
   padding-top: 1.4rem;
 }
 .is-account .stmt-label {
   padding-left: 1.25rem;
-  opacity: 0.9;
+  color: rgba(var(--v-theme-on-surface), 0.9);
 }
 .is-subtotal .stmt-label,
 .is-subtotal .stmt-amount {
@@ -314,12 +318,19 @@ function rowClass(row: StatementRow) {
   letter-spacing: 0.02em;
   padding-bottom: 0.25rem;
 }
+/* The print sheet is white whatever the theme, so the theme's text colour
+   (white in dark mode) cannot be used for the faded labels; nothing scrolls
+   on paper, so fading with opacity is safe here. */
 .is-print .is-section .stmt-label {
   font-size: 0.6rem;
   padding-top: 0.7rem;
+  color: inherit;
+  opacity: 0.65;
 }
 .is-print .is-account .stmt-label {
   padding-left: 0.6rem;
+  color: inherit;
+  opacity: 0.9;
 }
 .is-print .stmt-amount,
 .is-print .stmt-label {

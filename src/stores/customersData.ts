@@ -6,6 +6,8 @@ import type { RealtimeChannel } from '@supabase/supabase-js'
 import { useToast } from 'vue-toastification'
 import { useAuthUserStore } from '@/stores/authUser'
 import { fetchAllRows, fetchAllRowsForIds } from '@/stores/shared/paging'
+import { getErrorMessage } from '@/utils/helpers'
+import { useDiscountsDataStore } from '@/stores/discountsData'
 
 const toast = useToast()
 
@@ -28,6 +30,20 @@ export const productPreferenceOptions: { title: string; value: ProductPreference
   { title: 'Generics', value: 'generics' },
   { title: 'Both', value: 'both' },
 ]
+
+/**
+ * The customer categories in use (customers.category is free text). Offered
+ * as picks on every customer form so the same kind of customer is spelled
+ * the same way — the imported book already has "DISPENSING MEDS" beside
+ * "DISPENSING MDS" and a "GOVERNMENT HOSPITA;". Staff may still type a new one.
+ */
+export const customerCategoryOptions = ['DRUGSTORE', 'PRIVATE HOSPITAL', 'GOVERNMENT HOSPITAL', 'DISPENSING MDS', 'LGU']
+
+/** A typed category as stored: trimmed, upper case like the imported ones, blank as null. */
+export const normalizeCustomerCategory = (value: string | null | undefined): string | null => {
+  const v = (value ?? '').trim().replace(/\s+/g, ' ').toUpperCase()
+  return v || null
+}
 
 export const productPreferenceLabel = (value: string | null | undefined): string | null =>
   productPreferenceOptions.find((o) => o.value === value)?.title ?? null
@@ -545,7 +561,7 @@ export const useCustomersDataStore = defineStore('customersData', () => {
           usage.documents ? `${usage.documents} order(s)/sale(s)` : '',
           usage.deliveryReceipts ? `${usage.deliveryReceipts} delivery receipt(s)` : '',
         ].filter(Boolean).join(' and ')
-        toast.error(`This customer has ${parts}, so it cannot be deleted. Keep this copy and delete the other one instead.`, { timeout: 10000 })
+        toast.error(`This customer has ${parts}, so it cannot be deleted. If it is a duplicate, open Duplicates and use Merge into… to move them onto the copy you keep.`, { timeout: 10000 })
         return false
       }
       const { data: customer } = await supabase.from('customers').select('name, department, address').eq('id', id).maybeSingle()
@@ -578,6 +594,182 @@ export const useCustomersDataStore = defineStore('customersData', () => {
     }
   }
 
+  /**
+   * Fold one copy of a customer into another: its orders and sales, delivery
+   * receipts and stock reservations move to the copy being kept, then the
+   * emptied copy is removed.
+   *
+   * Imported duplicates each carry an opening receivable, so none of them
+   * could be deleted ("has 1 order(s)/sale(s)") and staff went round in
+   * circles. Nothing in the ledger changes: entries hang off the orders, not
+   * the customer — only which customer record the orders are filed under.
+   *
+   * The kept copy keeps its own name, address, contact and terms; a field it
+   * has blank is filled from the other copy. Terms (rows and the older pricing
+   * columns, as one set) move over only when the kept copy has none of its own
+   * in either form (two sets would price orders twice over); the columns are
+   * written in one update before the rows move, so a retry never sees half a set,
+   * and a logs row records that this merge copied them, so a retry knows them
+   * from the kept copy's own.
+   *
+   * Not atomic (JS-over-RPC convention), but ordered so a failure part-way is
+   * harmless and a retry finishes it: references move first (each move leaves
+   * both copies valid), and the copy is deleted last, only once nothing points
+   * at it any more.
+   */
+  async function mergeCustomer(fromId: number, intoId: number): Promise<{ success: boolean; moved?: Record<string, number>; error?: string }> {
+    if (fromId === intoId) return { success: false, error: 'Pick a different copy to keep.' }
+    const blank = (v: unknown) => v == null || (typeof v === 'string' && v.trim() === '')
+    // The customer columns orders fall back to when a customer has no terms rows.
+    const pricingColumns = ['markup_percent', 'discount_rate', 'rebate_rate', 'rebate_ratio_distribution']
+    loading.value = true
+    clearError()
+    try {
+      const [{ data: from, error: fromError }, { data: into, error: intoError }] = await Promise.all([
+        supabase.from('customers').select('*').eq('id', fromId).maybeSingle(),
+        supabase.from('customers').select('*').eq('id', intoId).maybeSingle(),
+      ])
+      if (fromError || intoError) throw fromError ?? intoError
+      if (!from || !into) return { success: false, error: 'One of the two customers no longer exists. Refresh and try again.' }
+
+      const moved: Record<string, number> = {}
+      for (const table of ['transactions', 'delivery_receipts', 'reserved_products'] as const) {
+        const { data, error: moveError } = await supabase
+          .from(table).update({ customer_id: intoId }).eq('customer_id', fromId).select('id')
+        if (moveError) {
+          return { success: false, error: `Moving its ${table.replace('_', ' ')} failed (${moveError.message}). Nothing was deleted — run the merge again to finish.` }
+        }
+        moved[table] = data?.length ?? 0
+      }
+
+      // Terms are ONE set: the discounts rows plus the older pricing columns
+      // (orders price from those columns when a customer has no rows). The
+      // kept copy keeps its own set if it has one; otherwise the other copy's
+      // whole set moves over. Columns are written first, all in ONE update, and
+      // the rows move after — so a run that fails part-way leaves either none
+      // of the set copied or all of its columns, never half (a half-copied set
+      // used to read as the kept copy's own terms on the retry, which then
+      // skipped the rest and deleted the copy holding it).
+      const fromRow = from as Record<string, unknown>
+      const intoRow = into as Record<string, unknown>
+      const sameValue = (a: unknown, b: unknown) => (blank(a) ? blank(b) : !blank(b) && String(a) === String(b))
+      // Whether an earlier run of THIS merge already copied the columns is
+      // recorded, not guessed: a logs row is written right after the copy, and
+      // the copy is undone if that row cannot be written. Matching values alone
+      // prove nothing — the kept copy can simply carry the same figures.
+      const provenance = `Copied pricing from customer #${fromId} into #${intoId}:`
+      const { data: priorCopy, error: priorCopyError } = await supabase
+        .from('logs').select('id')
+        .eq('module', 'customers').eq('action', 'customer_merge_pricing')
+        .like('description', `${provenance}%`)
+        .limit(1)
+      if (priorCopyError) throw priorCopyError
+      const columnsCopiedBefore = !!priorCopy?.length
+      // Pricing columns are the kept copy's own unless this merge put them there.
+      const keptOwnColumns = !columnsCopiedBefore && pricingColumns.some((key) => !blank(intoRow[key]))
+      const { data: keptTerms, error: termsReadError } = await supabase
+        .from('discounts').select('id').eq('customer_id', intoId).limit(1)
+      if (termsReadError) throw termsReadError
+      // Rows on the kept copy are its own, or ones an earlier run moved — that
+      // run had already written the columns, so either way nothing is left to copy.
+      const keptHasTerms = !!keptTerms?.length || keptOwnColumns
+
+      const fromHasColumns = pricingColumns.some((key) => !blank(fromRow[key]))
+      if (!keptHasTerms && !columnsCopiedBefore && fromHasColumns) {
+        const pricing = Object.fromEntries(pricingColumns.filter((key) => !blank(fromRow[key])).map((key) => [key, fromRow[key]]))
+        // Only if the kept copy's pricing is still what was read: terms someone
+        // saved on it meanwhile are never overwritten.
+        let write = supabase.from('customers').update(pricing).eq('id', intoId)
+        for (const key of pricingColumns) {
+          write = intoRow[key] == null ? write.is(key, null) : write.eq(key, intoRow[key] as string)
+        }
+        const { data: wrote, error: pricingError } = await write.select('id')
+        if (pricingError) return { success: false, error: `Copying its pricing failed (${pricingError.message}). Its orders were moved; the copy was not deleted — run the merge again to finish.` }
+        if (!wrote?.length) return { success: false, error: 'The kept copy\'s terms changed while merging. Nothing was deleted — check its terms and run the merge again.' }
+
+        const { user: copier } = await useAuthUserStore().getCurrentUser()
+        const { error: provenanceError } = await supabase.from('logs').insert({
+          created_by: copier?.id ?? null, action: 'customer_merge_pricing', module: 'customers', transaction_id: null,
+          description: `${provenance} ${Object.entries(pricing).map(([key, value]) => `${key}=${String(value)}`).join(', ')}`,
+        })
+        if (provenanceError) {
+          // Without the record a retry would read the copied figures as the kept
+          // copy's own and drop the other copy's terms rows — so take them back
+          // off (only if still exactly what was written).
+          const restore = Object.fromEntries(pricingColumns.map((key) => [key, intoRow[key] ?? null]))
+          let undo = supabase.from('customers').update(restore).eq('id', intoId)
+          for (const key of pricingColumns) {
+            const value = key in pricing ? pricing[key] : intoRow[key]
+            undo = value == null ? undo.is(key, null) : undo.eq(key, value as string)
+          }
+          const { data: undone, error: undoError } = await undo.select('id')
+          return {
+            success: false,
+            error: undoError || !undone?.length
+              ? `Its pricing was copied but the record of that could not be saved (${provenanceError.message}). Check the kept copy's markup, discount and rebate before merging again.`
+              : `Copying its pricing could not be recorded (${provenanceError.message}). Nothing was deleted — run the merge again.`,
+          }
+        }
+      }
+
+      const { error: termsError } = keptHasTerms
+        ? await supabase.from('discounts').delete().eq('customer_id', fromId)
+        : await supabase.from('discounts').update({ customer_id: intoId }).eq('customer_id', fromId)
+      if (termsError) return { success: false, error: `Its terms could not be moved (${termsError.message}). Nothing was deleted — run the merge again to finish.` }
+
+      // The cached terms on screen (Duplicates, order forms) follow the move.
+      await useDiscountsDataStore().refreshCustomerProfiles([intoId, fromId])
+
+      // Blank fields on the kept copy, filled from the other one. Each field is
+      // written only if it is STILL blank (null, or '' as read), so a value
+      // someone saved on the kept copy meanwhile is never overwritten. A failed
+      // fill stops the merge before the other copy — the only place those
+      // details live — is deleted; running it again finishes the job.
+      const filled: string[] = []
+      for (const [key, value] of Object.entries(from as Record<string, unknown>)) {
+        if (['id', 'name', 'created_at', 'updated_at'].includes(key)) continue
+        // Pricing was settled above as one set with the terms rows: when the
+        // kept copy keeps its own terms, none of the other copy's pricing may
+        // leak in one column at a time.
+        if (pricingColumns.includes(key)) continue
+        const kept = (into as Record<string, unknown>)[key]
+        if (!blank(kept) || blank(value)) continue
+        let write = supabase.from('customers').update({ [key]: value }).eq('id', intoId)
+        write = kept == null ? write.is(key, null) : write.eq(key, kept as string)
+        const { data: wrote, error: fillError } = await write.select('id')
+        if (fillError) {
+          return { success: false, error: `Copying its ${key.replace(/_/g, ' ')} failed (${fillError.message}). Its orders were moved; the copy was not deleted — run the merge again to finish.` }
+        }
+        if (wrote?.length) filled.push(key)
+      }
+
+      // Only once nothing points at it.
+      const usage = (await fetchCustomerUsage([fromId])).get(fromId)!
+      if (usage.documents || usage.deliveryReceipts) {
+        return { success: false, error: 'Something was still filed under the old copy, so it was not removed. Run the merge again.' }
+      }
+      const { error: deleteError } = await supabase.from('customers').delete().eq('id', fromId)
+      if (deleteError) throw deleteError
+
+      const { user } = await useAuthUserStore().getCurrentUser()
+      const { error: logError } = await supabase.from('logs').insert({
+        created_by: user?.id ?? null, action: 'customer_merged', module: 'customers', transaction_id: null,
+        description: `Merged customer #${fromId} ${from.name ?? ''} into #${intoId}: ${moved.transactions} order(s)/sale(s), `
+          + `${moved.delivery_receipts} DR(s), ${moved.reserved_products} reservation(s) moved`
+          + `${filled.length ? `; filled ${filled.join(', ')}` : ''}`,
+      })
+      if (logError) console.warn('mergeCustomer: activity log insert failed:', logError.message)
+
+      removeLocal(fromId)
+      return { success: true, moved }
+    } catch (err) {
+      handleError(err, 'Failed to merge customers')
+      return { success: false, error: getErrorMessage(err) || 'Failed to merge customers.' }
+    } finally {
+      loading.value = false
+    }
+  }
+
   const resetStore = () => {
     customers.value = []
     currentCustomer.value = undefined
@@ -590,7 +782,7 @@ export const useCustomersDataStore = defineStore('customersData', () => {
     isLoading, hasError,
     pagedCustomers, pagedTotalCount, pagedLoading,
     fetchCustomers, searchCustomers, customerIdsNamed, fetchCustomerAreas, stampDepartmentIfBlank, fetchCustomersRPC,
-    createCustomer, updateCustomer, deleteCustomer, fetchCustomerUsage, fetchNamedCustomers, fetchRebateCustomers,
+    createCustomer, updateCustomer, deleteCustomer, mergeCustomer, fetchCustomerUsage, fetchNamedCustomers, fetchRebateCustomers,
     startRealtime, stopRealtime, clearError, resetStore,
   }
 })

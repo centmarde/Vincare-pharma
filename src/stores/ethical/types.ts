@@ -72,6 +72,15 @@ export type EthicalOrderType = {
   ads_amount: number | null
   terms_days: number | null
   due_date: string | null
+  /**
+   * The day the sale is dated on — approved_at once invoiced (the picked
+   * invoice date, or the day it was confirmed); a draft's picked date; for an
+   * order imported before drafts existed, created_at. A draft with no picked
+   * date has none yet.
+   */
+  invoice_date: string | null
+  /** The invoice date picked on the form (ethical_details.invoice_date), if any. */
+  picked_invoice_date: string | null
   amount_paid: number | null
   paid_at: string | null
   created_by: string | null
@@ -129,5 +138,11 @@ export type OrderPayload = {
   ads?: number        // in-kind marketing give — posts to 6010, not 6030
   termsDays?: number
   remarks?: string
+  /**
+   * 'YYYY-MM-DD' for an invoice dated earlier than the day it is confirmed (a
+   * paper invoice entered late). Omitted = dated the day it is confirmed. The
+   * sale books, and its terms run, from this day.
+   */
+  invoiceDate?: string
   lines: EthicalLineInput[]
 }

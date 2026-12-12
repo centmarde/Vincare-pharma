@@ -64,6 +64,36 @@ export async function generateDocNumber(
 
 // ─── Generic Supabase-backed number generators ──────────────────────────────
 
+/** PostgREST's per-response row cap. */
+const numberPageSize = 1000
+
+/**
+ * Every number already used in a series, across the given `transactions`
+ * columns. Page by page: one read returns at most 1000 rows, and past 1000
+ * documents a year (expenses reached EXP-2026-1422) the highest numbers went
+ * unseen — a TAKEN number was minted on every retry and recording failed with
+ * "duplicate key ... transactions_expense_no_key". Ordered by id so pages
+ * neither overlap nor skip. A failed page stops the read with what it has: the
+ * guess then fails safely on the unique index, as it always did.
+ */
+async function readSeriesNumbers(columns: string[], prefix: string): Promise<(string | null | undefined)[]> {
+  const nums: (string | null | undefined)[] = []
+  for (const col of columns) {
+    for (let from = 0; ; from += numberPageSize) {
+      const { data, error } = await supabase
+        .from('transactions')
+        .select(`id, ${col}`)
+        .like(col, `${prefix}%`)
+        .order('id', { ascending: true })
+        .range(from, from + numberPageSize - 1)
+      if (error || !data) break
+      nums.push(...(data as unknown as Record<string, string>[]).map((r) => r[col]))
+      if (data.length < numberPageSize) break
+    }
+  }
+  return nums
+}
+
 /**
  * Next `PREFIX-YYYY-NNN` document number for a `transactions` column.
  *
@@ -85,15 +115,7 @@ export async function generateNextNumber(
   prefix: string,
   alsoScan: string[] = [],
 ): Promise<string> {
-  const nums: (string | null | undefined)[] = []
-  for (const col of [column, ...alsoScan]) {
-    const { data } = await supabase
-      .from('transactions')
-      .select(col)
-      .like(col, `${prefix}%`)
-    nums.push(...((data ?? []) as unknown as Record<string, string>[]).map((r) => r[col]))
-  }
-  return nextDocNumber(nums, prefix)
+  return nextDocNumber(await readSeriesNumbers([column, ...alsoScan], prefix), prefix)
 }
 
 /**
@@ -135,15 +157,7 @@ export async function getLatestReferenceNo(
   prefix: string,
   alsoScan: string[] = [],
 ): Promise<number> {
-  const nums: (string | null | undefined)[] = []
-  for (const col of [column, ...alsoScan]) {
-    const { data } = await supabase
-      .from('transactions')
-      .select(col)
-      .like(col, `${prefix}%`)
-    nums.push(...((data ?? []) as unknown as Record<string, string>[]).map((r) => r[col]))
-  }
-  return maxDocSeq(nums)
+  return maxDocSeq(await readSeriesNumbers([column, ...alsoScan], prefix))
 }
 
 /** Generate a Purchase Requisition number (PR-YYYY-NNN). */

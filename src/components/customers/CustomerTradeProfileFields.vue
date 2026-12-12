@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { productPreferenceOptions } from '@/stores/customersData'
+import { customerCategoryOptions, productPreferenceOptions } from '@/stores/customersData'
 import type { CreateCustomerData } from '@/stores/customersData'
 import type { CustomerTerms } from '@/stores/discountsData'
 import CustomerTermsEditor from './CustomerTermsEditor.vue'
@@ -86,6 +86,21 @@ const rebatePaymentModeOptions = [
     density="compact"
     hide-details
     class="mb-3"
+  />
+
+  <!-- Tidied to upper case when the form saves (normalizeCustomerCategory), so
+       a typed "drugstore" matches the imported DRUGSTORE rows. -->
+  <v-combobox
+    v-model="form.category"
+    :items="customerCategoryOptions"
+    label="Category"
+    placeholder="e.g. DRUGSTORE, PRIVATE HOSPITAL"
+    clearable
+    variant="outlined"
+    density="compact"
+    hide-details
+    class="mb-3"
+    prepend-inner-icon="mdi-shape-outline"
   />
 
   <v-select

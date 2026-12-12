@@ -7,7 +7,8 @@ import { formatCurrency, formatDatePR_ISO, formatExpiryMonthYear } from '@/utils
 const props = withDefaults(defineProps<{
   modelValue: boolean
   transfer: StockTransferType | null
-  // 'warehouse' reviewers approve/reject; 'outlet' requesters confirm receipt.
+  // 'warehouse' reviewers approve/reject and receive returns to main;
+  // 'outlet' requesters confirm receipt at a branch.
   mode?: 'warehouse' | 'outlet'
 }>(), {
   mode: 'outlet',
@@ -20,7 +21,7 @@ const emit = defineEmits<{
 
 const {
   loading, receivedQtys, displayItems,
-  isPendingApproval, isApproved,
+  isPendingApproval, isApproved, fromMain, toMain,
   onHand, stockLoading, shortProductCount, shortBy, onHandFor, batchLabel,
   handleApprove, handleReject, handleMarkReceived, loadStock,
   swapItem, swapOptions, swapLoading, swapFailed, swapSavingId, openSwap, closeSwap, chooseSwap,
@@ -31,8 +32,10 @@ const {
   () => props.modelValue && props.mode === 'warehouse',
 )
 
-// The approver sees warehouse on-hand in place of the (still empty) received column.
+// The approver sees on-hand at the source in place of the (still empty) received column.
 const showStock = computed(() => props.mode === 'warehouse' && isPendingApproval.value)
+// A branch receives on the Sales page; a return to main on the Warehouse page.
+const canReceive = computed(() => isApproved.value && (props.mode === 'warehouse' ? toMain.value : !toMain.value))
 
 async function onApprove() {
   await handleApprove()
@@ -80,11 +83,18 @@ function onSwapDialog(open: boolean) {
 
       <v-card-text class="pa-4 pa-sm-5">
         <v-row dense class="mb-2">
-          <v-col cols="6">
-            <div class="text-caption text-medium-emphasis">Warehouse</div>
-            <div class="text-body-2 font-weight-medium">{{ transfer.warehouse?.name ?? '—' }}</div>
+          <v-col cols="6" sm="4">
+            <div class="text-caption text-medium-emphasis">From</div>
+            <div class="text-body-2 font-weight-medium">{{ transfer.from_name }}</div>
           </v-col>
-          <v-col cols="6">
+          <v-col cols="6" sm="4">
+            <div class="text-caption text-medium-emphasis">To</div>
+            <div class="text-body-2 font-weight-medium">
+              {{ transfer.to_name ?? '—' }}
+              <v-chip v-if="toMain" size="x-small" color="info" variant="tonal" label class="ml-1">return</v-chip>
+            </div>
+          </v-col>
+          <v-col cols="12" sm="4">
             <div class="text-caption text-medium-emphasis">Requested</div>
             <div class="text-body-2 font-weight-medium">{{ formatDatePR_ISO(transfer.created_at) }}</div>
           </v-col>
@@ -108,7 +118,7 @@ function onSwapDialog(open: boolean) {
             <div class="d-flex align-center flex-wrap ga-2">
               <span class="flex-grow-1">
                 {{ shortProductCount }} {{ shortProductCount === 1 ? 'product is' : 'products are' }}
-                short of warehouse stock, listed first. This transfer can't be approved until
+                short at {{ transfer.from_name }}, listed first. This transfer can't be approved until
                 {{ shortProductCount === 1 ? 'it is' : 'they are' }} covered.
               </span>
               <v-btn size="small" variant="text" class="text-none" prepend-icon="mdi-refresh" @click="loadStock">
@@ -123,7 +133,7 @@ function onSwapDialog(open: boolean) {
             density="compact"
             class="mb-3"
           >
-            Could not read warehouse stock. Approve still checks it.
+            Could not read the stock at {{ transfer.from_name }}. Approve still checks it.
           </v-alert>
         </template>
 
@@ -161,7 +171,7 @@ function onSwapDialog(open: boolean) {
                 </div>
                 <!-- No requested batch/brand on hand? Send another batch of the same product. -->
                 <v-btn
-                  v-if="showStock"
+                  v-if="showStock && fromMain"
                   size="x-small"
                   :variant="shortBy(item) > 0 ? 'tonal' : 'text'"
                   :color="shortBy(item) > 0 ? 'error' : 'primary'"
@@ -183,7 +193,7 @@ function onSwapDialog(open: boolean) {
                   <span v-else>—</span>
                 </template>
                 <v-text-field
-                  v-if="isApproved && mode === 'outlet'"
+                  v-if="canReceive"
                   v-model.number="receivedQtys[item.id]"
                   type="number"
                   min="0"
@@ -219,8 +229,8 @@ function onSwapDialog(open: boolean) {
             Approve
           </v-btn>
         </template>
-        <!-- The outlet confirms receipt once the warehouse has approved. -->
-        <template v-else-if="mode === 'outlet' && isApproved">
+        <!-- The destination confirms receipt once the transfer is approved. -->
+        <template v-else-if="canReceive">
           <v-btn
             color="success"
             class="text-none font-weight-bold"

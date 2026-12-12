@@ -21,6 +21,7 @@ type FilterMatch = boolean | [number, number][]
 
 const REFERENCE_TYPE_OPTIONS: { value: ReferenceType; title: string }[] = [
   { value: 'sales_invoice', title: 'Sales Invoice' },
+  { value: 'delivery_receipt', title: 'Delivery Receipt' },
   { value: 'sales_return', title: 'Sales Return' },
   { value: 'goods_return', title: 'Customer Return' },
   { value: 'payment', title: 'Payment' },
@@ -226,6 +227,10 @@ export function useGeneralJournal() {
     const entry = entries.value.find((e) => e.id === entryId)
     if (entry) {
       const impact = await gl.describeReversalImpact(entry)
+      if (impact && 'lookupFailed' in impact) {
+        toast.error('Could not check the document this entry came from, so it was not reversed. Please try again.')
+        return
+      }
       if (impact) {
         toast.warning(
           `This entry came from ${impact.docNo}, which is still ${impact.status}. `
