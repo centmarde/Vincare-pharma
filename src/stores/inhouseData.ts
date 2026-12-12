@@ -14,7 +14,8 @@ import { useCustomersDataStore } from '@/stores/customersData'
 import type { CustomerType } from '@/stores/customersData'
 import type { Shortfall, CanvassQuote, CanvassSelection, CanvassPRResult } from '@/utils/canvassTypes'
 import { govtShelfLife, QUALIFICATION_MONTHS } from '@/utils/qualification'
-import { describeProduct, formatCurrency } from '@/utils/helpers'
+import { describeProduct, formatCurrency, getErrorMessage } from '@/utils/helpers'
+import { documentDateProblem, storedDocumentDate } from '@/utils/documentDate'
 import { isCreditSettlement, paymentDiscount } from '@/utils/paymentMethods'
 import { collectionCreatedAt, paidBeforeDocument, paidSoFar, paymentDateProblem, roundPeso, saveOrderBalance, settleAgainst } from '@/stores/shared/collectionSettlement'
 import type { ChequeDetails } from '@/utils/paymentMethods'
@@ -614,6 +615,49 @@ export const useInhouseDataStore = defineStore('inhouseData', () => {
     return { success: true }
   }
 
+  // Has every unit on the order gone out on a SAVED delivery receipt? The
+  // delivered count on a line is only a claim while a delivery is being
+  // recorded: deliver() stamps it first, then moves stock, then saves the DR,
+  // and puts the count back if the DR fails. Closing the order on the counts
+  // alone let a Re-check (or a second delivery running at the same time) mark
+  // it delivered from a delivery that then failed — opening payment for goods
+  // that never left. A receipt's lines are written in one insert and never
+  // undone, so they are the committed record. Counted per product: older
+  // receipts carry no order line id, and the totals per product are the same
+  // either way. Both the claims and the receipts must cover the order; a
+  // failed read counts as not complete (the order stays open, nothing lost).
+  async function deliveryComplete(orderId: number): Promise<boolean> {
+    // Both reads page past PostgREST's 1000-row cap: a cut-off receipt list
+    // would read as "not fully delivered" and leave a finished order open.
+    let orderLines: { product_id: number | null; qty_stock_out: number | null; actual_count_stock_out: number | null }[]
+    let receiptLines: { product_id: number | null; qty: number | null }[]
+    try {
+      [orderLines, receiptLines] = await Promise.all([
+        fetchAllRows<{ id: number; product_id: number | null; qty_stock_out: number | null; actual_count_stock_out: number | null }>(() =>
+          supabase.from('transaction_items')
+            .select('id, product_id, qty_stock_out, actual_count_stock_out')
+            .eq('transaction_id', orderId)
+            .order('id', { ascending: true })),
+        fetchAllRows<{ id: number; product_id: number | null; qty: number | null }>(() =>
+          supabase.from('delivery_receipt_items')
+            .select('id, product_id, qty, receipt:delivery_receipt_id!inner(order_id)')
+            .eq('receipt.order_id', orderId)
+            .order('id', { ascending: true })),
+      ])
+    } catch (err) {
+      console.warn('deliveryComplete: could not read the order or its receipts:', getErrorMessage(err))
+      return false
+    }
+    if (!orderLines.length) return false
+    if (orderLines.some((l) => (l.actual_count_stock_out ?? 0) < (l.qty_stock_out ?? 0))) return false
+
+    const needed = new Map<number | null, number>()
+    for (const l of orderLines) needed.set(l.product_id, (needed.get(l.product_id) ?? 0) + (l.qty_stock_out ?? 0))
+    const receipted = new Map<number | null, number>()
+    for (const i of receiptLines) receipted.set(i.product_id, (receipted.get(i.product_id) ?? 0) + (i.qty ?? 0))
+    return [...needed].every(([productId, qty]) => (receipted.get(productId) ?? 0) >= qty)
+  }
+
   // Read-only warehouse stock check for display — NO status flip, NO po_no
   // minting. Used when a detail view merely OPENS an awaiting_stock order, so
   // simply looking at an order never advances it or mints a document number.
@@ -648,6 +692,23 @@ export const useInhouseDataStore = defineStore('inhouseData', () => {
       .eq('id', orderId)
       .maybeSingle()
     if (fetchError || !order) { handleError(fetchError, 'Failed to recheck stock'); return [] }
+
+    // Every unit already on a saved receipt: the order is complete, not short.
+    // deliver() leaves an order open when it can't re-read after the last DR;
+    // without this the order would sit at ready/awaiting_stock with nothing
+    // left to deliver. Judged on saved receipts, never on a delivery still
+    // being recorded (see deliveryComplete). Closed the way deliver() closes it.
+    if (await deliveryComplete(orderId)) {
+      const finalPo = !order.po_no ? await generateDocNumber('PO', getLatestReferenceNo) : undefined
+      await supabase
+        .from('transactions')
+        .update({ status: 'delivered', updated_at: new Date().toISOString(), ...(finalPo ? { po_no: finalPo } : {}) })
+        .eq('id', orderId)
+        .eq('transaction_type', 'inhouse_order')
+        .in('status', ['awaiting_stock', 'ready'])
+      await fetchOrders()
+      return []
+    }
 
     const shortfall = await computeShortfall(orderId)
 
@@ -698,7 +759,10 @@ export const useInhouseDataStore = defineStore('inhouseData', () => {
   const deliver = async (
     orderId: number,
     lines: { item_id: number; qty: number }[],
-    opts: { receivedBy?: string; remarks?: string } = {},
+    // deliveredOn: 'YYYY-MM-DD' for goods that went out on an earlier day (a
+    // paper DR entered late); omit for today. The DR — and so the sale in the
+    // ledger — is dated on it.
+    opts: { receivedBy?: string; remarks?: string; deliveredOn?: string } = {},
   ) => {
     loading.value = true
     clearError()
@@ -707,7 +771,7 @@ export const useInhouseDataStore = defineStore('inhouseData', () => {
 
     const { data: order, error: fetchError } = await supabase
       .from('transactions')
-      .select('id, status, customer_id, po_no, inhouse_no')
+      .select('id, status, customer_id, po_no, inhouse_no, created_at')
       .eq('id', orderId)
       .eq('transaction_type', 'inhouse_order')
       .maybeSingle()
@@ -716,12 +780,23 @@ export const useInhouseDataStore = defineStore('inhouseData', () => {
       loading.value = false; return { success: false }
     }
     // Awaiting stock may deliver what is on hand now; each line is still
-    // checked against the stock there (below), and the order is marked
-    // delivered — and booked — only once every line is complete.
+    // checked against the stock there (below). The order is marked delivered
+    // only once every line is complete, but each delivery receipt books its own
+    // sale in the ledger as it is issued (gl_project_events, 'delivery_receipt').
     if (order.status !== 'ready' && order.status !== 'delivered' && order.status !== 'awaiting_stock') {
       toast.error('Order is not ready for delivery.')
       loading.value = false; return { success: false }
     }
+    const deliveryProblem = documentDateProblem(opts.deliveredOn, 'delivery date',
+      { at: order.created_at as string, what: 'order date' })
+    if (deliveryProblem) {
+      toast.error(deliveryProblem)
+      loading.value = false; return { success: false }
+    }
+    // Today's delivery keeps the real time; only an earlier day carries its date.
+    const deliveredOn = storedDocumentDate(opts.deliveredOn) ?? null
+    // Local midnight of the delivery day (validated above), or now.
+    const shelfLifeAsOf = opts.deliveredOn ? new Date(`${opts.deliveredOn.slice(0, 10)}T00:00:00`) : new Date()
 
     // Read ONCE for the whole order, not per line: the approval is a
     // per-order decision ("this order may ship short-dated stock"), and asking
@@ -802,7 +877,9 @@ export const useInhouseDataStore = defineStore('inhouseData', () => {
       // SHORT-DATED is a contract term the business may waive, so an executive
       // approval on this order lets it through; without one it still blocks,
       // pointing at how to get it.
-      const shelf = govtShelfLife(product?.expiry_date as string | null)
+      // Judged on the day the goods went out: a paper DR entered late must not
+      // be refused for shelf life the batch only lost after it was delivered.
+      const shelf = govtShelfLife(product?.expiry_date as string | null, shelfLifeAsOf)
       if (!shelf.ok && shelf.reason === 'expired') {
         problems.push(issueRow(product, item.product_id, 'Expired — cannot be delivered'))
         continue
@@ -921,10 +998,11 @@ export const useInhouseDataStore = defineStore('inhouseData', () => {
     }
 
     // Issue the DR document (dedicated delivery_receipts tables, owned by drStore).
-    const drLines = planned.map((l) => ({ product_id: l.product_id, qty: l.qty, unit_price: l.unit_price }))
+    const drLines = planned.map((l) => ({ product_id: l.product_id, qty: l.qty, unit_price: l.unit_price, order_item_id: l.item_id }))
     const drResponse = await drStore.createDeliveryReceipt({
       orderId, orderNo: order.inhouse_no, source: 'inhouse_order', customerId: order.customer_id,
       poNo: order.po_no || null, receivedBy: opts.receivedBy || null, lines: drLines,
+      deliveredOn,
     }, user.id)
     if (!drResponse.success) {
       // Stock has left the shelf by now; without a receipt nothing would
@@ -934,13 +1012,11 @@ export const useInhouseDataStore = defineStore('inhouseData', () => {
     }
     const drNo = drResponse.drNo!
 
-    // Supabase can't compare two columns server-side, so check client-side.
-    const { data: allItems } = await supabase
-      .from('transaction_items').select('qty_stock_out, actual_count_stock_out').eq('transaction_id', orderId)
-    const stillShort = ((allItems ?? []) as unknown as { qty_stock_out?: number; actual_count_stock_out?: number }[])
-      .some(i => (i.actual_count_stock_out ?? 0) < (i.qty_stock_out ?? 0))
-
-    if (!stillShort) {
+    // Complete only on saved receipts: another delivery on this order may have
+    // claimed the remaining lines and still fail. A failed read counts as
+    // still short — the order stays open; the next delivery or Re-check stock
+    // settles it.
+    if (await deliveryComplete(orderId)) {
       // An order delivered while it was short never passed the re-check that
       // mints its company PO, so it gets one now — written only where the PO
       // is still empty, so one a re-check minted meanwhile is never replaced.

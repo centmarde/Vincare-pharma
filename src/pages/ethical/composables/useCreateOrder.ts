@@ -8,7 +8,8 @@ import { useAgentsDataStore } from '@/stores/agentsData'
 import { useOutletsDataStore } from '@/stores/outletsData'
 import { useStockSourcingStore } from '@/stores/stockSourcingData'
 import type { LocationStock, StockLocationId } from '@/stores/stockSourcingData'
-import { parseTermDays } from '@/utils/helpers'
+import { parseTermDays, toLocalISODate } from '@/utils/helpers'
+import { documentDateProblem } from '@/utils/documentDate'
 import { useCustomerPicker } from '@/composables/useCustomerPicker'
 import { useFormDraft } from '@/composables/useFormDraft'
 import type { DraftPrintDocument } from '@/components/orderPrint/useDraftOrderPrint'
@@ -72,6 +73,14 @@ export function useCreateOrder(onCreated: () => void) {
   // default: it holds the bulk of the catalogue.
   const sourceLocationId = ref<StockLocationId>(null)
   const remarks = ref('')
+  // The invoice date: today, or the date on a paper invoice entered late. The
+  // sale books — and the terms run — from it. Deliberately NOT in the form
+  // draft below: a draft saved yesterday would quietly restore yesterday's date
+  // and backdate the invoice.
+  const today = () => toLocalISODate(new Date())
+  const invoiceDate = ref(today())
+  const invoiceDateError = computed(() => documentDateProblem(invoiceDate.value, 'invoice date'))
+  const invoiceBackdated = computed(() => !!invoiceDate.value && invoiceDate.value !== today())
   const lines = ref<FormLine[]>([])
   // Set while the form is editing a saved server-side draft (still haggling —
   // lines/qty/prices open until it is invoiced). null = a brand-new order.
@@ -182,10 +191,11 @@ export function useCreateOrder(onCreated: () => void) {
   // which deliberately leaves such rows un-aged.
   const termsDays = computed(() => parseTermDays(selectedCustomer.value?.term_days) ?? 0)
   const total = computed(() => subtotal.value - discountAmount.value)
+  // Counted from the invoice date, on the calendar date itself (the same sum
+  // confirmDraft writes), so the hour and the timezone cannot shift it a day.
   const dueDatePreview = computed(() => {
-    const d = new Date()
-    d.setDate(d.getDate() + termsDays.value)
-    return d.toISOString().slice(0, 10)
+    const [y, m, d] = (invoiceDate.value || today()).split('-').map(Number)
+    return toLocalISODate(new Date(y, m - 1, d + termsDays.value))
   })
 
   // ---- Profitability guardrails -------------------------------------------
@@ -335,6 +345,11 @@ export function useCreateOrder(onCreated: () => void) {
     if (!customerId.value) { toast.warning('Select a customer.'); return false }
     if (!outletId.value) { toast.warning('Select a branch.'); return false }
     if (!validLines.value.length) { toast.warning('Add at least one product with quantity.'); return false }
+    if (!invoiceDate.value) { toast.warning('Enter the invoice date.'); return false }
+    // Checked against the clock now, not the cached computed: a form left open
+    // past midnight would otherwise judge the date against yesterday.
+    const dateProblem = documentDateProblem(invoiceDate.value, 'invoice date')
+    if (dateProblem) { toast.warning(dateProblem); return false }
     // Below cost is allowed (a marketing call) and ₱0 is a free giveaway, but a
     // negative price is a typo — other lines could hide it in the total.
     const negative = validLines.value.find(l => !(Number(l.unit_price) >= 0))
@@ -356,6 +371,10 @@ export function useCreateOrder(onCreated: () => void) {
       ads: adsAmount.value || undefined,
       termsDays: termsDays.value || undefined,
       remarks: remarks.value || undefined,
+      // Only an earlier day is kept on the draft; today means "dated the day
+      // it is invoiced", as before. Compared with today as of THIS save: open
+      // the form on the 30th and save on the 1st, and the 30th is now earlier.
+      invoiceDate: invoiceDate.value && invoiceDate.value !== today() ? invoiceDate.value : undefined,
       lines: validLines.value.map(l => ({
         product_id: l.product_id!,
         quantity: l.quantity,
@@ -435,6 +454,7 @@ export function useCreateOrder(onCreated: () => void) {
     outletId.value = order.outlet_id
     sourceLocationId.value = order.warehouse_id ?? null
     remarks.value = order.remarks ?? ''
+    invoiceDate.value = order.picked_invoice_date ?? today()
     lines.value = (order.items ?? []).map(it => ({
       product_id:   it.product_id,
       product_name: it.product?.product_name ?? '',
@@ -464,6 +484,7 @@ export function useCreateOrder(onCreated: () => void) {
     outletId.value = null
     sourceLocationId.value = null
     remarks.value = ''
+    invoiceDate.value = today()
     lines.value = []
     sourcingPreview.value = []
     addLine()
@@ -485,8 +506,13 @@ export function useCreateOrder(onCreated: () => void) {
     if (!outlets.value.length) await outletsStore.fetchOutlets()
     if (!locations.value.length) await sourcingStore.fetchLocations()
     // Restore a locally-autosaved new order, then fall back to defaults for
-    // anything blank. Never over a server draft being edited.
-    if (!draftOrder) draft.restore()
+    // anything blank. Never over a server draft being edited. A new order's
+    // invoice date starts at today as of THIS opening — the composable may
+    // have been created on an earlier day, and the autosave doesn't keep it.
+    if (!draftOrder) {
+      invoiceDate.value = today()
+      draft.restore()
+    }
     if (!outletId.value) outletId.value = outletOptions.value[0]?.value ?? null
     if (!lines.value.length) addLine()
     // A restored draft can arrive with lines already on it, so the panel has to
@@ -502,7 +528,7 @@ export function useCreateOrder(onCreated: () => void) {
    */
   const draftPrintDocument = computed<DraftPrintDocument>(() => ({
     docNo: null,
-    date: null,
+    date: invoiceBackdated.value ? invoiceDate.value : null,
     customer: selectedCustomer.value ?? null,
     meta: [
       { label: 'Medical Sales Representative', value: agentOptions.value.find((a) => a.value === agentId.value)?.title },
@@ -526,6 +552,7 @@ export function useCreateOrder(onCreated: () => void) {
   return {
     draftPrintDocument,
     loading, customerId, agentId, outletId, sourceLocationId, remarks, lines, editingDraftId, isEditingDraft,
+    invoiceDate, invoiceDateError, invoiceBackdated, today,
     customerSearch, customerOptions, selectedCustomer, agentOptions,
     outletOptions, locationOptions, sourceLocationName,
     sourcingPreview, sourcingLoading, shortSourcingRows, hasSourcingShortfall, refreshSourcing,

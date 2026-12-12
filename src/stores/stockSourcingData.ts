@@ -4,6 +4,7 @@ import { defineStore } from 'pinia'
 import { supabase } from '@/lib/supabase'
 import { getErrorMessage } from '@/utils/helpers'
 import { useProductsDataStore } from '@/stores/productsData'
+import { adjustMainStock } from '@/stores/products/stockMovement'
 
 /**
  * WHERE STOCK LIVES — the single resolver.
@@ -276,14 +277,21 @@ export const useStockSourcingStore = defineStore('stockSourcing', () => {
     })
   }
 
+  const maxDrawAttempts = 5
+
   /**
    * Remove `qty` from a location. Returns false on failure so the caller can
    * report it rather than assume the stock moved.
+   *
+   * `allowExpired` is for stock going BACK to the main warehouse (a branch
+   * returning expired goods for disposal) — the one movement where expired
+   * stock is the point, not a mistake. Nothing that sells passes it.
    */
   async function drawStock(
     locationId: StockLocationId,
     productId: number,
     qty: number,
+    options: { allowExpired?: boolean } = {},
   ): Promise<boolean> {
     if (qty <= 0) return true
     // The plan already refuses expired lines; this is the backstop at the point
@@ -292,64 +300,121 @@ export const useStockSourcingStore = defineStore('stockSourcing', () => {
     // to be cached -- an empty set from a call that never fetched would make
     // this guard silently pass everything, which is the opposite of a backstop.
     // Cheap in the per-line loop: ensure* is a no-op inside its TTL.
-    if (!(await productsStore.ensureExpiredProductIds())) return false
-    if (productsStore.expiredProductIds.has(productId)) return false
+    if (!options.allowExpired) {
+      if (!(await productsStore.ensureExpiredProductIds())) return false
+      if (productsStore.expiredProductIds.has(productId)) return false
+    }
     clearError()
     try {
       if (locationId == null) {
+        // Compare-and-set, refusing to go below zero -- the same guarded write
+        // every other main-stock movement uses.
+        const moved = await adjustMainStock(productId, -qty)
+        if (moved.ok) return true
+        if (moved.reason === 'error') throw new Error(moved.message ?? 'stock write failed')
+        return false
+      }
+
+      for (let attempt = 0; attempt < maxDrawAttempts; attempt++) {
+        // A branch can hold MORE THAN ONE row for the same product — nothing in
+        // the schema prevents it, and both this store and transfer-receiving
+        // insert a row when they find none. availabilityAt sums them, so drawing
+        // has to span them too; maybeSingle() would error on exactly the data
+        // availability just reported as in stock.
         const { data, error: readError } = await supabase
-          .from('products')
-          .select('current_stock')
-          .eq('id', productId)
-          .maybeSingle()
-        if (readError) throw readError
-        const onHand = (data?.current_stock as number | null) ?? 0
-        const { error: writeError } = await supabase
-          .from('products')
-          .update({ current_stock: onHand - qty })
-          .eq('id', productId)
-        if (writeError) throw writeError
-        return true
-      }
-
-      // A branch can hold MORE THAN ONE row for the same product — nothing in
-      // the schema prevents it, and both this store and transfer-receiving
-      // insert a row when they find none. availabilityAt sums them, so drawing
-      // has to span them too; maybeSingle() would error on exactly the data
-      // availability just reported as in stock.
-      const { data, error: readError } = await supabase
-        .from('warehouse_products')
-        .select('id, total_qty')
-        .eq('warehouse_id', locationId)
-        .eq('product_id', productId)
-        .order('id', { ascending: true })
-      if (readError) throw readError
-
-      const rows = data ?? []
-      const available = rows.reduce((sum, r) => sum + ((r.total_qty as number | null) ?? 0), 0)
-      // Fail closed. A partial draw would be recorded by the caller as a full
-      // one, so take all of it or none — no row means the branch has never held
-      // it, and inventing a negative row would conjure stock that never existed.
-      if (available < qty) return false
-
-      let remaining = qty
-      for (const row of rows) {
-        if (remaining <= 0) break
-        const onHand = (row.total_qty as number | null) ?? 0
-        const take = Math.min(remaining, onHand)
-        if (take <= 0) continue
-        const { error: writeError } = await supabase
           .from('warehouse_products')
-          .update({ total_qty: onHand - take })
-          .eq('id', row.id)
-        if (writeError) throw writeError
-        remaining -= take
+          .select('id, total_qty')
+          .eq('warehouse_id', locationId)
+          .eq('product_id', productId)
+          .order('id', { ascending: true })
+        if (readError) throw readError
+
+        const rows = data ?? []
+        const available = rows.reduce((sum, r) => sum + ((r.total_qty as number | null) ?? 0), 0)
+        // Fail closed. A partial draw would be recorded by the caller as a full
+        // one, so take all of it or none — no row means the branch has never held
+        // it, and inventing a negative row would conjure stock that never existed.
+        if (available < qty) return false
+
+        // Each row is written only if it still holds the figure just read, so
+        // two draws at once cannot both spend the same units. Whatever this
+        // attempt already took is put back before giving up or trying again,
+        // so a draw is all-or-nothing across rows.
+        const taken: { id: number; qty: number }[] = []
+        let remaining = qty
+        let clash = false
+        for (const row of rows) {
+          if (remaining <= 0) break
+          const asRead = row.total_qty as number | null
+          const take = Math.min(remaining, asRead ?? 0)
+          if (take <= 0) continue
+          const written = await writeBranchRow(row.id as number, asRead, (asRead ?? 0) - take)
+          if (written === 'error') {
+            await undoBranchDraw(taken)
+            throw new Error('Failed to write branch stock')
+          }
+          if (written === 'conflict') {
+            clash = true
+            break
+          }
+          taken.push({ id: row.id as number, qty: take })
+          remaining -= take
+        }
+        if (!clash) return true
+        if (!(await undoBranchDraw(taken))) {
+          throw new Error('A draw clashed with another and could not be put back')
+        }
       }
-      return true
+      return false
     } catch (err) {
       handleError(err, 'Failed to draw stock')
       return false
     }
+  }
+
+  /**
+   * Write one branch row's total ONLY if it still holds `asRead`. 'conflict'
+   * means another movement got there first; nothing was written.
+   */
+  async function writeBranchRow(
+    rowId: number,
+    asRead: number | null,
+    next: number,
+  ): Promise<'ok' | 'conflict' | 'error'> {
+    const base = supabase.from('warehouse_products').update({ total_qty: next }).eq('id', rowId)
+    const guarded = asRead == null ? base.is('total_qty', null) : base.eq('total_qty', asRead)
+    const { data, error: writeError } = await guarded.select('id')
+    if (writeError) return 'error'
+    return data?.length ? 'ok' : 'conflict'
+  }
+
+  /** Add `delta` to one branch row, re-reading on a clash. */
+  async function addToBranchRow(rowId: number, delta: number): Promise<boolean> {
+    for (let attempt = 0; attempt < maxDrawAttempts; attempt++) {
+      const { data, error: readError } = await supabase
+        .from('warehouse_products')
+        .select('total_qty')
+        .eq('id', rowId)
+        .maybeSingle()
+      if (readError || !data) return false
+      const asRead = data.total_qty as number | null
+      const written = await writeBranchRow(rowId, asRead, (asRead ?? 0) + delta)
+      if (written === 'ok') return true
+      if (written === 'error') return false
+    }
+    return false
+  }
+
+  /** Put back what a failed multi-row draw already took. */
+  async function undoBranchDraw(taken: { id: number; qty: number }[]): Promise<boolean> {
+    let ok = true
+    for (const t of taken) {
+      if (!(await addToBranchRow(t.id, t.qty))) {
+        ok = false
+        console.warn(`[stockSourcing] could not put ${t.qty} back on warehouse_products ${t.id}`)
+      }
+    }
+    return ok
   }
 
   /**
@@ -366,19 +431,9 @@ export const useStockSourcingStore = defineStore('stockSourcing', () => {
     clearError()
     try {
       if (locationId == null) {
-        const { data, error: readError } = await supabase
-          .from('products')
-          .select('current_stock')
-          .eq('id', productId)
-          .maybeSingle()
-        if (readError) throw readError
-        const onHand = (data?.current_stock as number | null) ?? 0
-        const { error: writeError } = await supabase
-          .from('products')
-          .update({ current_stock: onHand + qty })
-          .eq('id', productId)
-        if (writeError) throw writeError
-        return true
+        const moved = await adjustMainStock(productId, qty)
+        if (moved.ok) return true
+        throw new Error(moved.message ?? `stock write failed (${moved.reason})`)
       }
 
       // Same multi-row reality as drawStock. Everything goes back onto the
@@ -394,11 +449,10 @@ export const useStockSourcingStore = defineStore('stockSourcing', () => {
 
       const target = (data ?? [])[0]
       if (target) {
-        const { error: writeError } = await supabase
-          .from('warehouse_products')
-          .update({ total_qty: ((target.total_qty as number | null) ?? 0) + qty })
-          .eq('id', target.id)
-        if (writeError) throw writeError
+        // Guarded add, so a concurrent movement on the same row is not erased.
+        if (!(await addToBranchRow(target.id as number, qty))) {
+          throw new Error('Failed to write branch stock')
+        }
         return true
       }
 

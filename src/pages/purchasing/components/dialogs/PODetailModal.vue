@@ -1,11 +1,13 @@
 <script setup lang="ts">
+import { formatCurrency, formatDatePO_Written, formatExpiryMonthYear, formatDateOnlyLongMonth } from '@/utils/helpers'
 import { usePODetailModal, company } from '../../composables/usePODetailModal'
 import { usePurchaseBreakdown } from '../../composables/usePurchaseBreakdown'
-import PurchaseChargeRows from '../PurchaseChargeRows.vue'
-import PurchaseChargeLines from '../PurchaseChargeLines.vue'
-import { formatCurrency, formatDatePO_Written, formatExpiryMonthYear, formatDateOnlyLongMonth } from '@/utils/helpers'
 import type { PurchaseOrder } from '../../composables/usePODetailModal'
+import PurchaseChargeLines from '../PurchaseChargeLines.vue'
+import PurchaseChargeRows from '../PurchaseChargeRows.vue'
 import type { PR } from '@/stores/purchaseRequisitionData'
+import POPriceEditDialog from './POPriceEditDialog.vue'
+import { ref, computed } from 'vue'
 import { useDisplay } from 'vuetify'
 
 const { mobile } = useDisplay()
@@ -23,13 +25,17 @@ const emit = defineEmits<{
 
 const { printArea, poNumber, emptyRows, uniqueSuppliers, showActualQty, handlePrint } = usePODetailModal(props, emit)
 const { breakdown } = usePurchaseBreakdown(() => props.po)
+const priceEditOpen = ref(false)
+// Once a PO is complete (stock received), its prices can never be edited.
+const canEditPrices = computed(() => !!props.po && !!props.pr && props.po.status !== 'complete')
 </script>
 
 <template>
   <v-dialog
     :model-value="modelValue"
-    :max-width="mobile ? '95%' : '860'"
+    :max-width="mobile ? '95%' : '980'"
     scrollable
+    class="po-dialog"
     @update:model-value="emit('update:modelValue', $event)"
   >
     <v-card flat rounded="lg" class="print-area">
@@ -269,20 +275,68 @@ const { breakdown } = usePurchaseBreakdown(() => props.po)
       <v-divider />
 
       <v-card-actions :class="mobile ? 'pa-3 ga-2 justify-end' : 'pa-4 ga-2 justify-end'">
+        
         <v-btn variant="outlined" size="small" class="text-none" @click="emit('update:modelValue', false)">
           Close
+        </v-btn><v-btn
+          v-if="canEditPrices" variant="outlined" size="small" color="error" class="text-none" prepend-icon="mdi-currency-php" @click="priceEditOpen = true">
+          Edit Prices/Units
         </v-btn>
         <v-btn variant="text" size="small" color="error" prepend-icon="mdi-printer" @click="emit('print-requested')">
           Print Document
         </v-btn>
       </v-card-actions>
+      <POPriceEditDialog
+        v-model="priceEditOpen" :po="po" :pr="pr" :breakdown="breakdown"/>
     </v-card>
   </v-dialog>
 </template>
 
 <style scoped>
+/* Purchase Order Dialog */
+:deep(.po-dialog .v-overlay__content) {
+  width: 95vw !important;
+  max-width: 1200px !important;
+}
+.po-table {
+  width: 100%;
+  max-width: 100%;
+  overflow: hidden;
+}
+.po-table :deep(.v-table__wrapper) {
+  width: 100%;
+  overflow-x: hidden !important;
+}
+.po-table :deep(table) {
+  width: 100% !important;
+  min-width: 0 !important;
+  table-layout: fixed !important;
+  border-collapse: collapse;
+}
+.po-table :deep(th),
+.po-table :deep(td) {
+  padding: 8px 6px !important;
+  white-space: normal !important;
+  overflow-wrap: anywhere;
+  word-break: normal;
+  font-size: 12px;
+}
+.po-table :deep(th) {
+  background-color: #1565c0 !important;
+  color: #fff !important;
+  font-weight: 600 !important;
+  line-height: 1.4;
+  vertical-align: middle;
+}
+.po-table :deep(td) {
+  line-height: 1.5;
+  vertical-align: middle;
+}
+.po-table :deep(.text-right) {
+  text-align: right !important;
+}
 .empty-row td {
   height: 32px !important;
-  border-bottom: 1px solid rgba(0,0,0,0.05) !important;
+  border-bottom: 1px solid rgba(0, 0, 0, 0.05) !important;
 }
 </style>

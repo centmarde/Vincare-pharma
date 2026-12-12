@@ -3,6 +3,7 @@ import { computed, watch } from 'vue'
 import { formatCurrency, formatDate } from '@/utils/helpers'
 import { chequeLabel, collectionMethodLabel, collectionPaymentMethodOptions } from '@/utils/paymentMethods'
 import type { ARReceivableDetail, ARReceivablePayment } from '@/stores/financeData'
+import { isStillDelivering } from '@/stores/finance/receivables'
 import { financePageSizes, financeDefaultPageSize } from '../../composables/financeTable'
 import { arSourceDocument } from '../../composables/useAccountsReceivable'
 import ChangeRequestDialog from '@/components/changeRequests/dialogs/ChangeRequestDialog.vue'
@@ -35,6 +36,8 @@ const isCharge = computed(() => props.detail?.source === 'sale')
 watch(() => props.detail?.id, () => { if (isCharge.value) void crLoad() }, { immediate: true })
 // While a request is pending the sale is gated, so no further payment either.
 const changePending = computed(() => props.detail?.status === 'change_request')
+/** Still being delivered: owed for what went out, but no credit can be applied until it is complete. */
+const stillDelivering = computed(() => isStillDelivering(props.detail?.source, props.detail?.status))
 
 function requestPaymentChange(p: ARReceivablePayment) {
   const d = props.detail
@@ -220,8 +223,11 @@ const paymentHeaders = computed(() => isCharge.value
       <v-divider />
       <v-card-actions class="px-5 pb-5 pt-3 d-flex justify-end ga-2">
         <v-btn variant="outlined" class="text-none" @click="emit('update:modelValue', false)">Close</v-btn>
+        <span v-if="stillDelivering" class="text-caption text-medium-emphasis mr-auto">
+          Still being delivered — credit memos and payments open once every line is delivered.
+        </span>
         <v-btn
-          v-if="detail && detail.balance > 0.01 && !changePending"
+          v-if="detail && detail.balance > 0.01 && !changePending && !stillDelivering"
           variant="tonal"
           class="text-none"
           prepend-icon="mdi-file-document-minus-outline"

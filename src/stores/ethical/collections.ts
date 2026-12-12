@@ -66,7 +66,7 @@ export async function recordCollection(payload: {
 
   const { data: order, error: fetchError } = await supabase
     .from('transactions')
-    .select('id, status, created_at, total_amount, agent_id, ethical_no, ethical_details(amount_paid, rebate_amount, rebate_status)')
+    .select('id, status, created_at, approved_at, total_amount, agent_id, ethical_no, ethical_details(amount_paid, rebate_amount, rebate_status)')
     .eq('id', payload.orderId)
     .eq('transaction_type', 'ethical_order')
     .maybeSingle()
@@ -77,7 +77,9 @@ export async function recordCollection(payload: {
   if (order.status !== 'invoiced' && order.status !== 'partial') {
     toast.error('Order is not open for collection.'); loading.value = false; return { success: false }
   }
-  const tooEarly = paidBeforeDocument(payload.paidOn, order.created_at)
+  // Against the INVOICE date (approved_at), not created_at — that is when the
+  // draft was started, which for an invoice entered late is after the invoice.
+  const tooEarly = paidBeforeDocument(payload.paidOn, order.approved_at ?? order.created_at)
   if (tooEarly) { toast.error(tooEarly); loading.value = false; return { success: false } }
 
   const orderDetails = order.ethical_details as unknown as

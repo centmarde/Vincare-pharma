@@ -101,12 +101,49 @@ export function useChangeRequestContext(request: () => any) {
   }
 
   /** Field — now — after. */
-  const changeRows = computed(() => Object.entries(changes.value).map(([key, diff]) => ({
-    key,
-    label: changeFieldLabel(key),
-    now: display(key, diff.from),
-    after: display(key, diff.to),
-  })))
+  // const changeRows = computed(() => Object.entries(changes.value).map(([key, diff]) => ({
+  //   key,
+  //   label: changeFieldLabel(key),
+  //   now: display(key, diff.from),
+  //   after: display(key, diff.to),
+  // })))
+
+  // Product names for price edits, saved by the hidden __item_names entry
+  const itemNames = computed<Record<string, string>>(() => {
+    const all = (request()?.proposed_changes ?? {}) as Record<string, Diff>
+    return (all.__item_names?.to ?? {}) as Record<string, string>
+  })
+
+  /** Field — now — after. */
+  const changeRows = computed(() =>
+    Object.entries(changes.value).map(([key, diff]) => {
+      // PO price edit: show the product name and pesos
+      if (key.startsWith('price_')) {
+        const itemId = key.replace('price_', '')
+        return {
+          key,
+          label: `${itemNames.value[itemId] ?? `Item ${itemId}`} — unit price`,
+          now: formatCurrency(Number(diff.from)),
+          after: formatCurrency(Number(diff.to)),
+        }
+      }
+      if (key.startsWith('unit_')) {
+        const itemId = key.replace('unit_', '')
+        return {
+          key,
+          label: `${itemNames.value[itemId] ?? `Item ${itemId}`} — unit`,
+          now: String(diff.from ?? '—'),
+          after: String(diff.to ?? '—'),
+        }
+      }
+      return {
+        key,
+        label: changeFieldLabel(key),
+        now: display(key, diff.from),
+        after: display(key, diff.to),
+      }
+    }),
+  )
 
   /** What the document is, by type — the blanks left out. */
   const facts = computed(() => {
@@ -152,6 +189,9 @@ export function useChangeRequestContext(request: () => any) {
     const rawChanges = (r?.proposed_changes ?? {}) as Record<string, unknown>
 
     if (r?.request_type === 'undo_pr') return `Returns ${doc} to Pending Approval so it can be changed before it goes ahead.`
+    if (r?.request_type === 'edit_po_price') {
+      return `Updates the unit prices and units shown on ${doc} and recalculates the PO total (discount percent, tax and shipping stay the same). The product's cost, selling price and unit are updated too.`
+    }
 
     if ('__collection_id' in rawChanges) {
       const pay = c?.collection

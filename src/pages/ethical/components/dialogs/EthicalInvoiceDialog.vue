@@ -94,7 +94,7 @@ async function handlePrint() {
               </div>
             </v-col>
             <v-col cols="12" sm="5" class="text-left text-sm-right mt-2 mt-sm-0">
-              <div class="text-body-2">Date: {{ formatDatePR_ISO(order.created_at) }}</div>
+              <div class="text-body-2">Date: {{ formatDatePR_ISO(order.invoice_date ?? order.created_at) }}</div>
               <div class="text-body-2" v-if="order.agent?.name">Medical Sales Representative: {{ order.agent.name }}</div>
               <div class="text-body-2" v-if="order.terms_days">Terms: Net {{ order.terms_days }} days</div>
               <div class="text-body-2" v-if="order.due_date">Due: {{ formatDatePR_ISO(order.due_date) }}</div>

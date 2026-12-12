@@ -76,7 +76,8 @@ export type ProposeChangePayload = {
   reason?: string
 }
 
-export type ApplyResult = { success: boolean; resultId?: number; resultRef?: string; error?: string }
+/** `warning`: applied, but something needs a person's attention (shown to the approver). */
+export type ApplyResult = { success: boolean; resultId?: number; resultRef?: string; error?: string; warning?: string }
 
 // One approved edit against a document, for the "Edited" chip.
 export type AppliedEdit = {

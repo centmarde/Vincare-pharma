@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { reactive, ref } from 'vue'
-import { productPreferenceOptions } from '@/stores/customersData'
+import { customerCategoryOptions, normalizeCustomerCategory, productPreferenceOptions } from '@/stores/customersData'
 import type { CreateCustomerData } from '@/stores/customersData'
 import type { CustomerTerms } from '@/stores/discountsData'
 import CustomerTermsCard from '@/components/customers/CustomerTermsCard.vue'
@@ -79,6 +79,7 @@ const form = reactive<CreateCustomerData>({
   rebate_payment_account_no: props.customer?.rebate_payment_account_no ?? null,
   scheme: props.customer?.scheme ?? [],
   term_days: props.customer?.term_days ?? null,
+  category: props.customer?.category ?? null,
   product_sales_list: props.customer?.product_sales_list ?? null,
   owner_name: props.customer?.owner_name ?? null,
   owner_contact_no: props.customer?.owner_contact_no ?? null,
@@ -97,6 +98,7 @@ const formRef = ref()
 async function submit() {
   const { valid } = await formRef.value.validate()
   if (!valid) return
+  form.category = normalizeCustomerCategory(form.category)
   emit('submit', form)
 }
 </script>
@@ -206,6 +208,16 @@ async function submit() {
         <v-text-field v-model.number="form.target_sales" label="Target Sales" type="number" min="0" prefix="₱" />
       </v-col>
     </v-row>
+
+    <v-combobox
+      v-model="form.category"
+      :items="customerCategoryOptions"
+      label="Category"
+      hint="Pick one, or type a new category"
+      persistent-hint
+      clearable
+      class="mb-2"
+    />
 
     <v-select
       v-model="form.product_preference"

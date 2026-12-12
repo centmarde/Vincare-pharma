@@ -439,10 +439,33 @@ export const useDiscountsDataStore = defineStore('discountsData', () => {
     }
   }
 
+  /**
+   * Re-read the cached terms of these customers, after their rows moved
+   * outside saveCustomerTerms (a customer merge). A customer left with no rows
+   * drops out of the cache, as it would on a full load. Only touches a cache
+   * that has been loaded; otherwise the next load reads everything anyway.
+   */
+  async function refreshCustomerProfiles(customerIds: number[]) {
+    if (!profilesLoaded.value) return
+    const next = new Map(profilesByCustomer.value)
+    let stale = false
+    for (const id of customerIds) {
+      // This read's own error, not the shared one: a failed read returns no
+      // rows, and dropping the cached profile then would show real terms as
+      // unset. Keep what is cached and have the next list load read it all.
+      const { rows, error: readError } = await readCustomerRows(id)
+      if (readError) { stale = true; continue }
+      if (rows.length) next.set(id, buildDiscountProfile(rows))
+      else next.delete(id)
+    }
+    profilesByCustomer.value = next
+    if (stale) profilesLoaded.value = false
+  }
+
   return {
     loading, error,
     readCustomerRows, fetchForCustomer, fetchProfile,
     profilesByCustomer, ensureProfilesLoaded, profileFor,
-    saveCustomerTerms,
+    saveCustomerTerms, refreshCustomerProfiles,
   }
 })

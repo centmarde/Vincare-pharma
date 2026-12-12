@@ -4,6 +4,7 @@ import { useEthicalOrders } from '../composables/useEthicalOrders'
 import CreateOrderDialog from './dialogs/CreateOrderDialog.vue'
 import OrderDetailDialog from './dialogs/OrderDetailDialog.vue'
 import { formatCurrency } from '@/utils/helpers'
+import { formatDocumentDate } from '@/utils/documentDate'
 import type { EthicalOrderType } from '@/stores/ethicalData'
 import { useDisplay } from 'vuetify'
 
@@ -184,6 +185,10 @@ const notSet = (field: string) => `No ${field} set`
                         (Bal: {{ formatCurrency(balanceAmount(item)) }})
                       </span>
                     </div>
+                    <div v-if="item.invoice_date" class="d-flex align-center ga-1 mt-1">
+                      <v-icon size="12" icon="mdi-calendar-outline" />
+                      <span>{{ isDraft(item) ? 'Invoice date (on approval)' : 'Invoiced' }} {{ formatDocumentDate(item.invoice_date) }}</span>
+                    </div>
                     <div
                       v-if="item.due_date"
                       class="d-flex align-center ga-1 mt-1"
@@ -239,6 +244,14 @@ const notSet = (field: string) => `No ${field} set`
             <v-chip v-if="isAwaitingApproval(item.id)" color="info" label size="small" class="ml-1">
               Awaiting Approval
             </v-chip>
+          </template>
+          <template #item.invoice_date="{ item }">
+            <template v-if="item.invoice_date">
+              <span :class="{ 'text-medium-emphasis': isDraft(item) }">{{ formatDocumentDate(item.invoice_date) }}</span>
+              <!-- A draft's date is the one picked for when it is approved, not an invoice yet. -->
+              <div v-if="isDraft(item)" class="text-caption text-medium-emphasis">on approval</div>
+            </template>
+            <span v-else class="text-medium-emphasis font-italic">not invoiced</span>
           </template>
           <template #item.due_date="{ item }">
             <div :class="{ 'text-red': isOverdue(item) }">

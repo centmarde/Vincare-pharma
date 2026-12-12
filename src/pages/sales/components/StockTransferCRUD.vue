@@ -85,7 +85,7 @@ onMounted(init)
             {{ t.transfer_no ?? 'Draft' }}
           </v-list-item-title>
           <v-list-item-subtitle class="text-caption">
-            {{ t.warehouse?.name ?? '—' }} · {{ formatDatePR_ISO(t.created_at) }}
+            {{ t.from_name }} → {{ t.to_name ?? '—' }} · {{ formatDatePR_ISO(t.created_at) }}
           </v-list-item-subtitle>
           <template #append>
             <v-chip :color="statusColor(t.status)" size="x-small" variant="tonal" class="font-weight-bold">
@@ -114,8 +114,8 @@ onMounted(init)
           <span v-else class="text-medium-emphasis font-italic">Draft</span>
         </template>
 
-        <template #item.warehouse="{ item }">
-          {{ item.warehouse?.name ?? '—' }}
+        <template #item.route="{ item }">
+          {{ item.from_name }} → {{ item.to_name ?? '—' }}
         </template>
 
         <template #item.created_at="{ item }">

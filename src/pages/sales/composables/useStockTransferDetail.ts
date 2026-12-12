@@ -1,6 +1,6 @@
 import { ref, computed, watch } from 'vue'
 import { useToast } from 'vue-toastification'
-import { useStockTransfersDataStore } from '@/stores/stockTransfersData'
+import { transferDestination, useStockTransfersDataStore } from '@/stores/stockTransfersData'
 import type { StockTransferType, StockTransferItemType, TransferSubstitute, TransferSubstitutionNote } from '@/stores/stockTransfersData'
 import { formatCurrency, formatExpiryMonthYear } from '@/utils/helpers'
 import { useConfirmDialog } from '@/composables/useConfirmDialog'
@@ -24,8 +24,15 @@ export function useStockTransferDetail(
   const items = computed(() => transfer()?.stock_transfer_items ?? [])
   const isPendingApproval = computed(() => transfer()?.status === 'pending_approval')
   const isApproved = computed(() => transfer()?.status === 'approved')
+  /** Batch swaps offer the main warehouse's other batches, so only from main. */
+  const fromMain = computed(() => transfer()?.source_warehouse_id == null)
+  /** A return: the main warehouse receives it, on the Warehouse page. */
+  const toMain = computed(() => {
+    const t = transfer()
+    return !!t && transferDestination(t) === null
+  })
 
-  // ─── Warehouse stock (approver view of a pending transfer) ────────
+  // ─── Stock at the source (approver view of a pending transfer) ────
   // Read fresh on open, so a shortage shows on its line before Approve is
   // pressed — not as one long error after it.
   const onHand = ref<Map<number, number> | null>(null)
@@ -42,7 +49,7 @@ export function useStockTransferDetail(
     }
     const ids = [...new Set(items.value.map((i) => i.product_id).filter((id): id is number => id != null))]
     stockLoading.value = true
-    const stock = await transfersStore.fetchMainStock(ids)
+    const stock = await transfersStore.fetchSourceStock(t.source_warehouse_id, ids)
     // A newer open (another transfer, or closed) has taken over.
     if (request !== stockRequest) return
     onHand.value = stock
@@ -233,7 +240,7 @@ export function useStockTransferDetail(
 
   async function handleMarkReceived() {
     const t = transfer()
-    if (!t || !t.warehouse_id) return
+    if (!t || t.to_name == null) return
 
     if (missingReceivedQty.value > 0) {
       toast.warning('Please enter a received quantity for every item.')
@@ -256,7 +263,7 @@ export function useStockTransferDetail(
 
   return {
     loading, receivedQtys, items, displayItems,
-    isPendingApproval, isApproved, missingReceivedQty,
+    isPendingApproval, isApproved, fromMain, toMain, missingReceivedQty,
     onHand, stockLoading, shortProductCount, shortBy, onHandFor, batchLabel,
     handleApprove, handleReject, handleMarkReceived, loadStock,
     swapItem, swapOptions, swapLoading, swapFailed, swapSavingId, openSwap, closeSwap, chooseSwap,
