@@ -31,6 +31,7 @@ const {
   missingActualCount,
   missingBatchNoCount,
   handleGenerateAllSkus,
+  handleGenerateAllQtys,
   handleMarkAsReceived,
   receivedDate,
   missingReceivedDate,
@@ -155,6 +156,17 @@ function onReceivedDateInput(val: string | null) {
             @click="handleGenerateAllSkus"
           >
             Generate all SKU
+          </v-btn>
+          <v-btn
+            variant="outlined"
+            size="small"
+            class="text-none"
+            prepend-icon="mdi-calculator"
+            :disabled="missingActualCount === 0 || savingAll"
+            :title="missingActualCount === 0 ? 'No items are missing an actual count' : ''"
+            @click="handleGenerateAllQtys"
+          >
+            Generate all QTY
           </v-btn>
           <v-btn variant="outlined" size="small" class="text-none" @click="emit('update:modelValue', false)">Cancel</v-btn>
           <v-btn

@@ -9,6 +9,8 @@ export type PRItem = {
   product_name: string
   brand?: string | null
   qty: number
+  // Stock-in quantity for the line (mirrors transaction_items.qty_stock_in).
+  qty_stock_in?: number | null
   cost_per_unit: number
   product_id?: number
   sku?: string | null

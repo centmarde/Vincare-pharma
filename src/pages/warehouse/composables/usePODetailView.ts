@@ -77,6 +77,22 @@ export function usePODetailView(
     }
   }
 
+  /**
+   * Fills every item that is still missing an actual count with its stock-in
+   * quantity (transaction_items.qty_stock_in), mirroring generateAllSkus() so
+   * user-entered counts are never overwritten. Mutates the reactive transaction
+   * items directly so the table/mobile inputs update immediately and
+   * missingActualCount recomputes on its own.
+   */
+  function generateAllQtys() {
+    const missing = transactionItems.value.filter(
+      (item) => item.actual_count_stock_in == null || Number(item.actual_count_stock_in) <= 0,
+    )
+    for (const item of missing) {
+      item.actual_count_stock_in = item.qty_stock_in ?? null
+    }
+  }
+
   async function saveAllItems(receivingItems: PRItem[]): Promise<boolean> {
     const validItems = receivingItems.filter(
       (item) =>
@@ -204,6 +220,7 @@ export function usePODetailView(
     missingActualCount,
     missingBatchNoCount,
     handleGenerateAllSkus: generateAllSkus,
+    handleGenerateAllQtys: generateAllQtys,
     handleMarkAsReceived,
     receivedDate,
     missingReceivedDate,
