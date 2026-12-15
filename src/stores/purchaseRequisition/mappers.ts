@@ -18,6 +18,7 @@ export function mapTransactionItems(transactionItems: any[]): PRItem[] {
     unit: ti.products?.unit ?? '—',
     product_name: ti.products?.product_name ?? '—',
     qty: ti.qty_stock_in ?? 0,
+    qty_stock_in: ti.qty_stock_in ?? null,
     // Line snapshot wins over the product master, per gl_sum_cost's convention.
     cost_per_unit: ti.cost_price ?? ti.unit_price ?? ti.products?.cost_price ?? 0,
     product_id: ti.product_id,
@@ -74,6 +75,7 @@ export function mapRPCItemsToPR(items: TransactionRPCRow['items']): PRItem[] {
     unit: it.unit ?? '—',
     product_name: it.product_name ?? '—',
     qty: it.qty_stock_in ?? 0,
+    qty_stock_in: it.qty_stock_in ?? null,
     cost_per_unit: it.cost_price ?? 0,
     product_id: it.product_id,
     sku: it.sku ?? null,

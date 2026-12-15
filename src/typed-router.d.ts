@@ -171,6 +171,7 @@ declare module 'vue-router/auto-routes' {
     '/purchasing/components/dialogs/IssuePOModal': RouteRecordInfo<'/purchasing/components/dialogs/IssuePOModal', '/purchasing/components/dialogs/IssuePOModal', Record<never, never>, Record<never, never>>,
     '/purchasing/components/dialogs/PODetailModal': RouteRecordInfo<'/purchasing/components/dialogs/PODetailModal', '/purchasing/components/dialogs/PODetailModal', Record<never, never>, Record<never, never>>,
     '/purchasing/components/dialogs/PODetailPrintTarget': RouteRecordInfo<'/purchasing/components/dialogs/PODetailPrintTarget', '/purchasing/components/dialogs/PODetailPrintTarget', Record<never, never>, Record<never, never>>,
+    '/purchasing/components/dialogs/POPriceEditDialog': RouteRecordInfo<'/purchasing/components/dialogs/POPriceEditDialog', '/purchasing/components/dialogs/POPriceEditDialog', Record<never, never>, Record<never, never>>,
     '/purchasing/components/dialogs/PRDetailModal': RouteRecordInfo<'/purchasing/components/dialogs/PRDetailModal', '/purchasing/components/dialogs/PRDetailModal', Record<never, never>, Record<never, never>>,
     '/purchasing/components/dialogs/PRDraftsDialog': RouteRecordInfo<'/purchasing/components/dialogs/PRDraftsDialog', '/purchasing/components/dialogs/PRDraftsDialog', Record<never, never>, Record<never, never>>,
     '/purchasing/components/dialogs/PREditDialog': RouteRecordInfo<'/purchasing/components/dialogs/PREditDialog', '/purchasing/components/dialogs/PREditDialog', Record<never, never>, Record<never, never>>,

@@ -4,11 +4,27 @@ import { usePODetailModal } from '@/pages/purchasing/composables/usePODetailModa
 import type { PurchaseOrder } from '@/pages/purchasing/composables/usePODetailModal'
 import { usePODetailView } from '../composables/usePODetailView'
 import type { PR } from '@/stores/purchaseRequisitionData'
+import { useAuthUserStore } from '@/stores/authUser'
 import PODetailViewBody from '../components/PODetailViewBody.vue'
 import { fromLocalISODate, toLocalISODate } from '@/utils/helpers'
 import { useDisplay } from 'vuetify'
 
 const { mobile } = useDisplay()
+
+const authStore = useAuthUserStore()
+
+// Normalize role id because Supabase metadata can be a string (e.g. "2").
+const userRoleId = computed<number | null>(() => {
+  const raw = authStore.userRole as unknown
+  if (raw === null || raw === undefined || raw === '') return null
+  const n = typeof raw === 'number' ? raw : Number(raw)
+  return Number.isNaN(n) ? null : n
+})
+
+// Only roles 1 and 2 may auto-fill all actual counts.
+const canGenerateAllQtys = computed(
+  () => userRoleId.value !== null && (userRoleId.value === 1 || userRoleId.value === 2),
+)
 
 const props = defineProps<{
   modelValue: boolean
@@ -31,6 +47,7 @@ const {
   missingActualCount,
   missingBatchNoCount,
   handleGenerateAllSkus,
+  handleGenerateAllQtys,
   handleMarkAsReceived,
   receivedDate,
   missingReceivedDate,
@@ -155,6 +172,18 @@ function onReceivedDateInput(val: string | null) {
             @click="handleGenerateAllSkus"
           >
             Generate all SKU
+          </v-btn>
+          <v-btn
+            v-if="canGenerateAllQtys"
+            variant="outlined"
+            size="small"
+            class="text-none"
+            prepend-icon="mdi-calculator"
+            :disabled="missingActualCount === 0 || savingAll"
+            :title="missingActualCount === 0 ? 'No items are missing an actual count' : ''"
+            @click="handleGenerateAllQtys"
+          >
+            Generate all QTY
           </v-btn>
           <v-btn variant="outlined" size="small" class="text-none" @click="emit('update:modelValue', false)">Cancel</v-btn>
           <v-btn
