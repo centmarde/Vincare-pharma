@@ -126,6 +126,15 @@ export const expensePaymentMethods = [
 
 export type ExpensePaymentMethod = typeof expensePaymentMethods[number]['value']
 
+/**
+ * payment_method of a supplier_payment row that is NOT a payment: it settles
+ * the gap between the system's (canvassed) total and the bill the supplier
+ * rounded to the nearest 10 / 100. No cash account, no cash moves; signed
+ * total_amount = billed balance − cheque (> 0 = paid less, < 0 = paid more).
+ * gl_project_events books it against 1040 Inventory (20261218).
+ */
+export const supplierRoundingMethod = 'supplier_rounding'
+
 export type CashClassification = 'CASA' | 'TIME_INVESTMENT' | 'PETTY_CASH'
 
 export type CashAccountType = {
@@ -246,7 +255,14 @@ export type APAgingRow = {
   reference_no: string | null
   supplier_id: number
   supplier_name: string | null
-  /** Our purchase order for this receipt. */
+  /**
+   * 'received' = goods in (a stock_in, a real bill). 'ordered' = a purchase
+   * order issued but not yet delivered — listed because suppliers are mostly
+   * paid before delivery, so it can be paid in advance. It is not owed yet in
+   * the books, so it stays out of the age buckets and "Total owed".
+   */
+  stage: 'received' | 'ordered'
+  /** Our purchase order for this receipt (or the order itself, when 'ordered'). */
   po_no: string | null
   /** The supplier's own document numbers (DO / DR / SI …), read from the remarks. */
   supplier_docs: string[]
@@ -263,7 +279,10 @@ export type SupplierAPRow = {
   supplier_id: number
   supplier_name: string | null
   total_received: number
+  /** Purchase orders issued but not yet delivered. */
+  total_ordered: number
   total_paid: number
+  /** What can still be paid: received + on order − paid. */
   outstanding: number
   cached_balance: number | null
   has_drift: boolean

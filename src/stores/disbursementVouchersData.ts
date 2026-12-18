@@ -7,6 +7,8 @@ import { useAuthUserStore } from '@/stores/authUser'
 import { generateNextNumber, insertWithDocRetry, getErrorMessage, formatCurrency } from '@/utils/helpers'
 import type { ExpenseCategory, ExpenseDepartment } from '@/stores/financeData'
 import { fetchAllRows, fetchAllRowsForIds } from '@/stores/shared/paging'
+import { fetchNamedBillsBalance, fetchSupplierPayable } from '@/stores/finance/payables'
+import { supplierRoundingMethod } from '@/stores/finance/types'
 
 // Disbursement Vouchers: draft ──print──> printed ──record──> recorded (or cancelled).
 // A voucher never moves money or posts to the GL — only its particulars do, at the
@@ -582,8 +584,8 @@ export const useDisbursementVouchersStore = defineStore('disbursementVouchers', 
       if (outstanding !== null && current.total_amount > outstanding + 0.005) {
         toast.warning(
           `This voucher pays ${formatCurrency(current.total_amount)} but `
-          + `${current.supplier_name ?? 'the supplier'} is only owed ${formatCurrency(outstanding)}. `
-          + 'It will be refused at recording unless the balance changes.',
+          + `${current.supplier_name ?? 'the supplier'} can only be paid ${formatCurrency(outstanding)} (received and on-order purchases, less payments). `
+          + 'If the supplier rounded the bill up, settle the difference when recording; otherwise it will be refused.',
         )
       }
     }
@@ -632,34 +634,43 @@ export const useDisbursementVouchersStore = defineStore('disbursementVouchers', 
   }
 
   /**
-   * What a supplier is still owed: goods received less payments made.
-   *
-   * Deliberately the same arithmetic as financeData's fetchSupplierAP rather
-   * than reading suppliers.balance — that cached column is decremented by
-   * payments but never incremented when new debt is received, so it drifts
-   * below the truth and would let this guard pass a payment it should block.
-   *
-   * Returns null on a query failure so the caller can refuse rather than treat
-   * "couldn't check" as "nothing owed".
+   * What a supplier can still be paid: goods received plus purchase orders on
+   * order (suppliers are mostly paid before delivery), less payments made.
+   * The same figure as the Supplier Payments page (fetchSupplierPayable).
+   * Null on a read failure, so the caller refuses.
    */
-  async function fetchSupplierOutstanding(supplierId: number): Promise<number | null> {
-    const [receivedRes, paidRes] = await Promise.all([
-      supabase.from('transactions').select('total_amount')
-        .eq('transaction_type', 'stock_in').eq('supplier_id', supplierId).neq('status', 'voided'),
-      supabase.from('transactions').select('total_amount')
-        .eq('transaction_type', 'supplier_payment').eq('supplier_id', supplierId).neq('status', 'voided'),
-    ])
-    if (receivedRes.error || paidRes.error) return null
-    const sum = (rows: { total_amount: number | null }[] | null) =>
-      (rows ?? []).reduce((total, r) => total + (r.total_amount ?? 0), 0)
-    return sum(receivedRes.data) - sum(paidRes.data)
+  function fetchSupplierOutstanding(supplierId: number): Promise<number | null> {
+    return fetchSupplierPayable(supplierId)
+  }
+
+  /**
+   * Whether a supplier voucher pays a different amount from the bills it
+   * names — usually because the supplier rounded the bill to the nearest
+   * 10 / 100 while the system holds the canvassed total. `difference` =
+   * billed − paid (> 0 = paying less). Null when it is not a supplier voucher,
+   * names no open bill, or matches; `{ error }` when the balance can't be read.
+   */
+  async function fetchVoucherBillDifference(voucher: Pick<VoucherType, 'supplier_id' | 'remarks' | 'total_amount'>):
+    Promise<{ refs: string[]; billed: number; paid: number; difference: number } | { error: string } | null> {
+    if (voucher.supplier_id == null) return null
+    const named = await fetchNamedBillsBalance(voucher.supplier_id, voucher.remarks)
+    if (!named) return { error: 'Could not read the balance of the bills this voucher pays.' }
+    if (!named.refs.length) return null
+    const difference = Math.round((named.balance - voucher.total_amount) * 100) / 100
+    if (Math.abs(difference) < 0.005) return null
+    return { refs: named.refs, billed: named.balance, paid: voucher.total_amount, difference }
   }
 
   // THE GATE the accountant asked for: expenses cannot be recorded until the
   // voucher has been printed and signed. Each particular becomes an ordinary
   // `expense` transaction, and cash is deducted ONCE for the voucher total
   // (one voucher = one payment = one check).
-  async function recordVoucherExpenses(voucherId: number) {
+  //
+  // settleRounding: the supplier rounded the bill, so the cheque differs from
+  // the bills the voucher names. Besides the payment, one supplier_rounding
+  // row closes those bills for the difference (no cash; the ledger books it
+  // to 1040 Inventory). Without it, paying less leaves the rest open.
+  async function recordVoucherExpenses(voucherId: number, options: { settleRounding?: boolean } = {}) {
     loading.value = true
     clearError()
 
@@ -702,6 +713,17 @@ export const useDisbursementVouchersStore = defineStore('disbursementVouchers', 
     // a voucher can sit printed and signed for days while other payments or
     // receipts move the balance, so the figure that matters is today's. The
     // form warns at print so the preparer sees it while it is still editable.
+    // Re-read now, not trusted from the confirmation: the figure that counts
+    // is the balance at the moment of recording.
+    let rounding: { refs: string[]; difference: number } | null = null
+    if (options.settleRounding && voucher.supplier_id) {
+      const found = await fetchVoucherBillDifference(voucher)
+      if (found && 'error' in found) {
+        toast.error(`${found.error} Nothing was recorded.`); loading.value = false; return { success: false }
+      }
+      rounding = found
+    }
+
     if (voucher.supplier_id) {
       const outstanding = await fetchSupplierOutstanding(voucher.supplier_id)
       if (outstanding === null) {
@@ -709,10 +731,12 @@ export const useDisbursementVouchersStore = defineStore('disbursementVouchers', 
         loading.value = false
         return { success: false }
       }
-      if (voucher.total_amount > outstanding + 0.005) {
+      // A rounded-UP bill raises what is owed by the difference.
+      const roundedUp = rounding && rounding.difference < 0 ? -rounding.difference : 0
+      if (voucher.total_amount > outstanding + roundedUp + 0.005) {
         toast.error(
           `This voucher pays ${formatCurrency(voucher.total_amount)} but `
-          + `${voucher.supplier_name ?? 'the supplier'} is only owed ${formatCurrency(outstanding)}. `
+          + `${voucher.supplier_name ?? 'the supplier'} can only be paid ${formatCurrency(outstanding)} (received and on-order purchases, less payments). `
           + 'Cancel it and issue a new voucher for the correct amount.',
         )
         loading.value = false
@@ -812,6 +836,47 @@ export const useDisbursementVouchersStore = defineStore('disbursementVouchers', 
       }
     }
 
+    // The rounding settlement, after the payment rows so it is rolled back
+    // with them. Names the bills (for the aging) and the voucher.
+    if (rounding) {
+      const roundingNote = `Supplier rounding on ${voucher.dv_no ?? `voucher #${voucher.id}`}: ${rounding.refs.join(', ')}`
+      const { data: adjustment, error: adjustmentError } = await insertWithDocRetry<{ id: number }>(
+        () => generateNextNumber('reference_no', `SP-${year}-`),
+        async (docNo) => supabase
+          .from('transactions')
+          .insert({
+            reference_no: docNo,
+            transaction_type: 'supplier_payment',
+            supplier_id: voucher.supplier_id,
+            status: 'recorded',
+            payment_method: supplierRoundingMethod,
+            subtotal: rounding.difference,
+            total_amount: rounding.difference,
+            paid_at: voucher.voucher_date ?? new Date().toISOString().slice(0, 10),
+            remarks: roundingNote,
+            cash_account_id: null,
+            created_by: user.id,
+          })
+          .select('id')
+          .single(),
+      )
+      const { error: adjustmentDetailsError } = adjustment
+        ? await supabase.from('finance_details').insert({
+          transaction_id: adjustment.id,
+          category: '1040',
+          paid_to: voucher.supplier_name ?? voucher.payee,
+        })
+        : { error: null }
+      if (adjustment) createdIds.push(adjustment.id)
+      if (adjustmentError || !adjustment || adjustmentDetailsError) {
+        await rollbackRecordedExpenses(createdIds)
+        handleError(adjustmentError ?? adjustmentDetailsError, 'Failed to record the rounding difference.')
+        toast.error(`${getErrorMessage(adjustmentError ?? adjustmentDetailsError) || 'Failed to record the rounding difference.'} Nothing was recorded.`)
+        loading.value = false
+        return { success: false }
+      }
+    }
+
     // Only now does money actually move. Best-effort, matching recordExpense.
     const { error: balanceError } = await supabase
       .from('cash_accounts')
@@ -826,8 +891,11 @@ export const useDisbursementVouchersStore = defineStore('disbursementVouchers', 
       .eq('status', 'printed')
     if (statusError) console.warn('recordVoucherExpenses: voucher status update failed:', statusError.message)
 
-    await logVoucher(user.id, 'voucher_record', `${voucher.dv_no} | ${createdIds.length} expense(s) | ${voucher.total_amount}`, voucherId)
-    toast.success(`${createdIds.length} expense${createdIds.length === 1 ? '' : 's'} recorded from ${voucher.dv_no}.`)
+    const recordedCount = voucher.items.length
+    const roundingText = rounding ? ` | rounding ${rounding.difference}` : ''
+    await logVoucher(user.id, 'voucher_record', `${voucher.dv_no} | ${recordedCount} expense(s) | ${voucher.total_amount}${roundingText}`, voucherId)
+    toast.success(`${recordedCount} expense${recordedCount === 1 ? '' : 's'} recorded from ${voucher.dv_no}`
+      + (rounding ? `; the ${formatCurrency(Math.abs(rounding.difference))} rounding difference was settled.` : '.'))
     await fetchVouchers()
     loading.value = false
     return { success: true, expenseIds: createdIds }
@@ -991,7 +1059,7 @@ export const useDisbursementVouchersStore = defineStore('disbursementVouchers', 
     vouchers, loading, error, isLoading, hasError,
     fetchVouchers, fetchVoucherById,
     createVoucher, updateVoucher,
-    markPrinted, recordVoucherExpenses, cancelVoucher, linkCustomer,
+    markPrinted, recordVoucherExpenses, fetchVoucherBillDifference, cancelVoucher, linkCustomer,
     fetchVoucherRefsForExpenses, fetchVoucherChequeFor, fetchOpenSupplierVouchers,
     clearError,
   }

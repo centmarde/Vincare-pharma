@@ -14,6 +14,7 @@ import {
   expenseDebitAccount,
 } from '@/stores/financeData'
 import type { CashClassification } from '@/stores/financeData'
+import { supplierRoundingMethod } from '@/stores/finance/types'
 import { useGLDataStore } from '@/stores/glData'
 import { voucherChequeFor } from '@/stores/disbursementVouchersData'
 import type { VoucherCheque } from '@/stores/disbursementVouchersData'
@@ -412,7 +413,7 @@ export async function voidSupplierPayment(
 ): Promise<{ success: boolean; error?: string }> {
   const { data: pay } = await supabase
     .from('transactions')
-    .select('supplier_id, total_amount, status, cash_account_id')
+    .select('supplier_id, total_amount, status, cash_account_id, payment_method')
     .eq('id', targetId)
     .eq('transaction_type', 'supplier_payment')
     .maybeSingle()
@@ -449,7 +450,8 @@ export async function voidSupplierPayment(
     .neq('status', 'voided')
   if (voidErr) return { success: false, error: voidErr.message }
 
-  if (pay.supplier_id && !fromVoucher) {
+  // A rounding settlement never touched the cached balance either.
+  if (pay.supplier_id && !fromVoucher && pay.payment_method !== supplierRoundingMethod) {
     const { data: s } = await supabase
       .from('suppliers').select('balance').eq('id', pay.supplier_id).maybeSingle()
     if (s) {

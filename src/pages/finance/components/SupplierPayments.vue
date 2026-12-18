@@ -8,13 +8,13 @@ import { apAgeBuckets } from '@/stores/financeData'
 import ChangeRequestDialog from '@/components/changeRequests/dialogs/ChangeRequestDialog.vue'
 import { useChangeRequestFiling } from '@/composables/useChangeRequestFiling'
 import { useFinanceChangeRequestStore } from '../stores/financeChangeRequest'
-import { expensePaymentMethods, type APUnappliedPayment, type SupplierPaymentType } from '@/stores/financeData'
+import { expensePaymentMethods, supplierRoundingMethod, type APUnappliedPayment, type SupplierPaymentType } from '@/stores/financeData'
 import { formatCurrency, formatDatePR_ISO } from '@/utils/helpers'
 import { financePageSizes } from '../composables/financeTable'
 
 const {
   loading, apUnapplied,
-  bucketTotals, totalOutstanding, oldestDays,
+  bucketTotals, totalOutstanding, onOrderTotal, oldestDays,
   selectedInvoiceIds, selectedInvoices, selectedTotal, selectionProblem,
   search, dateFrom, dateTo, dateRangeError, isFiltering, clearDates,
   filteredAging, filteredAP, filteredPayments, agingMatched, paymentsMatched,
@@ -28,7 +28,7 @@ const unappliedTotal = computed(() => apUnapplied.value.reduce((sum, u) => sum +
 function unappliedReason(u: APUnappliedPayment) {
   if (u.reason === 'over') return "more than that invoice's balance (paid twice?)"
   if (u.reason === 'surplus') return "names no PO and is more than all of this supplier's open invoices"
-  return 'no received invoice of this supplier has that number'
+  return 'no invoice or open purchase order of this supplier has that number'
 }
 
 const toast = useToast()
@@ -42,6 +42,19 @@ const { showDialog, config, isPending, isEdited, editTooltip, loadPending, open,
 const openingChange = ref<number | null>(null)
 async function openChange(p: SupplierPaymentType) {
   if (openingChange.value != null) return
+  // A rounding settlement moved no cash and has no voucher: it can only be
+  // undone (which reopens the difference on its bills), not edited.
+  if (p.payment_method === supplierRoundingMethod) {
+    open({
+      id: p.id,
+      ref: p.reference_no,
+      fields: [],
+      voidSummary: `Void ${p.reference_no ?? `adjustment #${p.id}`} — reverses its ledger entry against Inventory (1040) and reopens the ${formatCurrency(Math.abs(p.amount ?? 0))} rounding difference on ${p.supplier_name ?? 'the supplier'}'s bills.`,
+      allowEdit: false,
+      allowVoid: true,
+    })
+    return
+  }
   openingChange.value = p.id
   const voucher = await voucherChequeOf(p.id)
   openingChange.value = null
@@ -139,7 +152,8 @@ onMounted(async () => { await init(); await loadPending() })
             This page monitors what is owed. Payments are recorded as disbursement
             vouchers — press <strong>Pay</strong> on an invoice (or tick several from
             one supplier) and the voucher opens already filled in. Recording it
-            settles the balance here.
+            settles the balance here. Purchase orders not yet delivered are listed
+            too, marked <strong>On order</strong>, so they can be paid in advance.
           </p>
 
           <!-- Bucket strip -->
@@ -156,6 +170,11 @@ onMounted(async () => { await init(); await loadPending() })
             <v-sheet rounded="lg" border class="pa-3 flex-grow-1" style="min-width: 130px">
               <div class="text-caption text-medium-emphasis">Total owed</div>
               <div class="text-subtitle-1 font-weight-bold">{{ formatCurrency(totalOutstanding) }}</div>
+            </v-sheet>
+            <!-- Not delivered, so not owed yet: kept apart from the bills above. -->
+            <v-sheet rounded="lg" border class="pa-3 flex-grow-1" style="min-width: 130px">
+              <div class="text-caption text-medium-emphasis">On order, not delivered</div>
+              <div class="text-subtitle-1 font-weight-bold text-blue-grey">{{ formatCurrency(onOrderTotal) }}</div>
             </v-sheet>
           </div>
 
@@ -210,6 +229,12 @@ onMounted(async () => { await init(); await loadPending() })
             density="compact"
             items-per-page="10"
           >
+            <template #item.reference_no="{ item }">
+              <v-chip v-if="item.stage === 'ordered'" size="x-small" variant="tonal" color="blue-grey" label>
+                On order
+              </v-chip>
+              <span v-else class="text-no-wrap">{{ item.reference_no || '—' }}</span>
+            </template>
             <template #item.po_no="{ item }">
               <span class="text-no-wrap">{{ item.po_no || '—' }}</span>
             </template>
@@ -224,7 +249,17 @@ onMounted(async () => { await init(); await loadPending() })
               <span class="font-weight-bold">{{ formatCurrency(item.balance) }}</span>
             </template>
             <template #item.days_outstanding="{ item }">
-              <v-chip :color="bucketColor[item.bucket]" size="small" label>
+              <!-- Days since the order was raised; not overdue, it isn't delivered. -->
+              <v-chip
+                v-if="item.stage === 'ordered'"
+                color="blue-grey"
+                size="small"
+                label
+                title="Not delivered yet — can be paid in advance"
+              >
+                {{ item.days_outstanding }}d · on order
+              </v-chip>
+              <v-chip v-else :color="bucketColor[item.bucket]" size="small" label>
                 {{ item.days_outstanding }}d · {{ item.bucket }}
               </v-chip>
             </template>
@@ -245,7 +280,9 @@ onMounted(async () => { await init(); await loadPending() })
                 variant="tonal"
                 color="primary"
                 class="text-none"
-                title="Open a voucher already filled in for this invoice"
+                :title="item.stage === 'ordered'
+                  ? 'Open a voucher already filled in to pay this order in advance'
+                  : 'Open a voucher already filled in for this invoice'"
                 @click="payInvoices([item])"
               >
                 Pay
@@ -253,7 +290,7 @@ onMounted(async () => { await init(); await loadPending() })
             </template>
             <template #no-data>
               <div class="text-center text-caption text-medium-emphasis py-6">
-                Nothing outstanding — every received invoice is fully paid.
+                Nothing outstanding — every received invoice and open order is fully paid.
               </div>
             </template>
           </v-data-table>
@@ -264,7 +301,9 @@ onMounted(async () => { await init(); await loadPending() })
           <p class="text-caption text-medium-emphasis mt-3 mb-0">
             A payment counts toward the invoice whose PO or SI number it names (vouchers raised
             with <strong>Pay</strong> name their PO). A payment that names no PO or SI is applied
-            to that supplier's oldest unpaid invoice first.
+            to that supplier's oldest unpaid invoice first, and to orders not yet delivered only
+            after every received invoice is paid. A PO paid in advance keeps its payment when it
+            is received.
           </p>
 
           <!-- Payments that name a PO but could not be placed on it are listed,
@@ -310,6 +349,12 @@ onMounted(async () => { await init(); await loadPending() })
 
           <template #item.total_received="{ item }">
             {{ formatCurrency(item.total_received) }}
+          </template>
+
+          <template #item.total_ordered="{ item }">
+            <span :class="item.total_ordered ? '' : 'text-medium-emphasis'">
+              {{ item.total_ordered ? formatCurrency(item.total_ordered) : '—' }}
+            </span>
           </template>
 
           <template #item.total_paid="{ item }">
@@ -449,7 +494,19 @@ onMounted(async () => { await init(); await loadPending() })
           </template>
 
           <template #item.payment_method="{ item }">
-            {{ item.payment_method ?? '—' }}
+            <v-chip
+              v-if="item.payment_method === supplierRoundingMethod"
+              size="x-small"
+              variant="tonal"
+              color="blue-grey"
+              label
+              :title="(item.amount ?? 0) > 0
+                ? 'The supplier billed less than the system — settled against Inventory, no cash'
+                : 'The supplier billed more than the system — settled against Inventory, no cash'"
+            >
+              Rounding
+            </v-chip>
+            <template v-else>{{ item.payment_method ?? '—' }}</template>
           </template>
 
           <template #item.cr_actions="{ item }">

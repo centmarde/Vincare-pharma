@@ -115,6 +115,7 @@ export {
   expenseDepartments,
   expensePaymentMethods,
   apAgeBuckets,
+  supplierRoundingMethod,
 } from './finance/types'
 export { categoryTitle, apBucketFor, glCashCode, glAccountCodeFor, expenseDebitAccount } from './finance/helpers'
 

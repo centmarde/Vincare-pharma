@@ -60,6 +60,11 @@ const {
   handleSubmit,
   openPrint,
   handleRecord,
+  recordDifference,
+  roundingChoice,
+  canRecordPartial,
+  confirmRecordDifference,
+  cancelRecordDifference,
   openCancelDialog,
   closeCancelDialog,
   handleCancel,
@@ -476,6 +481,68 @@ onMounted(async () => {
     <!-- Cancelling is only reachable before recording; after that the expenses
          are real and must be voided through the change-request flow instead. -->
     <VoucherStampDialog v-model="showStampDialog" :voucher="stampTarget" />
+
+    <!-- A supplier voucher paying a different amount from the bills it names:
+         usually the supplier rounded the bill. Asked before anything is recorded. -->
+    <v-dialog :model-value="!!recordDifference" max-width="520" @update:model-value="cancelRecordDifference">
+      <v-card v-if="recordDifference" rounded="lg">
+        <v-card-title class="text-h6 font-weight-bold pa-5">
+          {{ recordDifference.voucher.dv_no ?? 'This voucher' }} doesn't match its bills
+        </v-card-title>
+        <v-card-text class="pa-5 pt-0 text-body-2">
+          <div class="d-flex justify-space-between mb-1">
+            <span>Bills it pays ({{ recordDifference.refs.join(', ') }})</span>
+            <strong>{{ formatCurrency(recordDifference.billed) }}</strong>
+          </div>
+          <div class="d-flex justify-space-between mb-1">
+            <span>This voucher pays</span>
+            <strong>{{ formatCurrency(recordDifference.paid) }}</strong>
+          </div>
+          <v-divider class="my-2" />
+          <div class="d-flex justify-space-between mb-4">
+            <span>Difference ({{ recordDifference.difference > 0 ? 'paying less' : 'paying more' }})</span>
+            <strong>{{ formatCurrency(Math.abs(recordDifference.difference)) }}</strong>
+          </div>
+
+          <v-radio-group v-model="roundingChoice" hide-details density="compact">
+            <v-radio value="settle">
+              <template #label>
+                <div>
+                  <div class="font-weight-medium">The supplier rounded the bill — settle the difference</div>
+                  <div class="text-caption text-medium-emphasis">
+                    The bills close. The {{ formatCurrency(Math.abs(recordDifference.difference)) }} goes to
+                    Inventory (1040); no extra cash moves.
+                  </div>
+                </div>
+              </template>
+            </v-radio>
+            <v-radio v-if="canRecordPartial" value="partial" class="mt-2">
+              <template #label>
+                <div>
+                  <div class="font-weight-medium">It's a partial payment — leave the rest open</div>
+                  <div class="text-caption text-medium-emphasis">
+                    {{ formatCurrency(recordDifference.difference) }} stays owed on Supplier Payments.
+                  </div>
+                </div>
+              </template>
+            </v-radio>
+          </v-radio-group>
+        </v-card-text>
+        <v-card-actions class="pa-4">
+          <v-spacer />
+          <v-btn variant="text" class="text-none" @click="cancelRecordDifference">Cancel</v-btn>
+          <v-btn
+            color="primary"
+            variant="flat"
+            class="text-none font-weight-bold"
+            :loading="loading"
+            @click="confirmRecordDifference"
+          >
+            Record Expense
+          </v-btn>
+        </v-card-actions>
+      </v-card>
+    </v-dialog>
 
     <v-dialog v-model="showCancelDialog" max-width="480">
       <v-card rounded="lg">

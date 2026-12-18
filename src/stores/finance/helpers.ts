@@ -63,8 +63,17 @@ type AllocPayment = { supplier_id: number; amount: number; remarks: string | nul
  * other PO.
  *
  * `invoices` must be sorted oldest first; `paid[i]` belongs to `invoices[i]`.
+ *
+ * A NEGATIVE amount is a supplier rounding adjustment where the supplier billed
+ * more than the system (see supplierRoundingMethod): it raises its PO's
+ * balance to the bill. Those are placed before every payment, so the cheque
+ * that paid the rounded-up bill fits on it instead of showing as paid twice.
  */
-export function allocateSupplierPayments(invoices: readonly AllocInvoice[], payments: readonly AllocPayment[]) {
+export function allocateSupplierPayments(invoices: readonly AllocInvoice[], unorderedPayments: readonly AllocPayment[]) {
+  const payments = [
+    ...unorderedPayments.filter((p) => p.amount < 0),
+    ...unorderedPayments.filter((p) => p.amount >= 0),
+  ]
   const remaining = invoices.map((inv) => inv.total_amount)
   const byKey = new Map<string, number[]>()
   invoices.forEach((inv, i) => {
