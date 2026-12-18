@@ -5,7 +5,7 @@ import type { APAgeBucket, APAgingRow, SupplierAPRow } from '@/stores/financeDat
 import { useSuppliersDataStore } from '@/stores/suppliersData'
 import { useDisbursementVouchersStore } from '@/stores/disbursementVouchersData'
 import type { OpenSupplierVoucher } from '@/stores/disbursementVouchersData'
-import type { SupplierPaymentType } from '@/stores/financeData'
+import { supplierRoundingMethod, type SupplierPaymentType } from '@/stores/financeData'
 import { useRouter } from 'vue-router'
 import { formatCurrency } from '@/utils/helpers'
 import { manilaDayOf } from './useDisbursementVouchers'
@@ -174,13 +174,13 @@ export function useSupplierPayments() {
     inRange(p.paid_at ?? p.created_at)
     && matches([p.reference_no, dvNoOf(p), poNumbersOf(p), p.supplier_name, p.payment_method, p.remarks], [p.amount])))
 
-  /** What the matches add up to. Voided payments are listed but not added. */
+  /** What the matches add up to. Voided payments and rounding settlements (no cash) are listed but not added. */
   const agingMatched = computed(() => ({
     count: filteredAging.value.length,
     total: filteredAging.value.reduce((sum, row) => sum + row.balance, 0),
   }))
   const paymentsMatched = computed(() => {
-    const live = filteredPayments.value.filter((p) => p.status !== 'voided')
+    const live = filteredPayments.value.filter((p) => p.status !== 'voided' && p.payment_method !== supplierRoundingMethod)
     return { count: filteredPayments.value.length, total: live.reduce((sum, p) => sum + (p.amount ?? 0), 0) }
   })
 

@@ -1,4 +1,5 @@
 import { ref, computed, watch } from 'vue'
+import { useToast } from 'vue-toastification'
 import type { LocationQuery } from 'vue-router'
 import { storeToRefs } from 'pinia'
 import { useFinanceDataStore } from '@/stores/financeData'
@@ -503,8 +504,45 @@ export function useDisbursementVouchers() {
     printTarget.value = null
   }
 
+  // ── Recording a supplier voucher whose amount differs from its bills ──
+  // Suppliers often round their bill to the nearest 10 / 100, so the cheque
+  // is not the canvassed total. Before recording, staff say which it is:
+  // rounding (close the bills, difference to Inventory) or a partial payment
+  // (leave the rest open — only possible when paying less).
+  const toast = useToast()
+
+  type RecordDifference = { voucher: VoucherType; refs: string[]; billed: number; paid: number; difference: number }
+  const recordDifference = ref<RecordDifference | null>(null)
+  const roundingChoice = ref<'settle' | 'partial'>('settle')
+  /** Paying more than the bills can only be rounding; paying less may be either. */
+  const canRecordPartial = computed(() => (recordDifference.value?.difference ?? 0) > 0)
+
   async function handleRecord(voucher: VoucherType) {
+    if (voucher.supplier_id != null) {
+      const found = await voucherStore.fetchVoucherBillDifference(voucher)
+      if (found && 'error' in found) {
+        toast.error(`${found.error} Nothing was recorded.`)
+        return
+      }
+      if (found) {
+        recordDifference.value = { voucher, ...found }
+        roundingChoice.value = 'settle'
+        return
+      }
+    }
     await voucherStore.recordVoucherExpenses(voucher.id)
+  }
+
+  async function confirmRecordDifference() {
+    const target = recordDifference.value
+    if (!target) return
+    const settle = roundingChoice.value === 'settle' || !canRecordPartial.value
+    const result = await voucherStore.recordVoucherExpenses(target.voucher.id, { settleRounding: settle })
+    if (result.success) recordDifference.value = null
+  }
+
+  function cancelRecordDifference() {
+    recordDifference.value = null
   }
 
   function openCancelDialog(voucher: VoucherType) {
@@ -538,6 +576,7 @@ export function useDisbursementVouchers() {
     matchedAmount, isPartialMatch, tableHeaders, filteredVouchers, searchTotals,
     init, openCreateDialog, openEditDialog, closeFormDialog, handleSubmit,
     openPrint, closePrintDialog, handleRecord,
+    recordDifference, roundingChoice, canRecordPartial, confirmRecordDifference, cancelRecordDifference,
     openCancelDialog, closeCancelDialog, handleCancel,
   }
 }

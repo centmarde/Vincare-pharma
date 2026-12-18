@@ -126,6 +126,15 @@ export const expensePaymentMethods = [
 
 export type ExpensePaymentMethod = typeof expensePaymentMethods[number]['value']
 
+/**
+ * payment_method of a supplier_payment row that is NOT a payment: it settles
+ * the gap between the system's (canvassed) total and the bill the supplier
+ * rounded to the nearest 10 / 100. No cash account, no cash moves; signed
+ * total_amount = billed balance − cheque (> 0 = paid less, < 0 = paid more).
+ * gl_project_events books it against 1040 Inventory (20261218).
+ */
+export const supplierRoundingMethod = 'supplier_rounding'
+
 export type CashClassification = 'CASA' | 'TIME_INVESTMENT' | 'PETTY_CASH'
 
 export type CashAccountType = {

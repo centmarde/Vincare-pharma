@@ -6,8 +6,8 @@ import { supabase } from '@/lib/supabase'
 import { useToast } from 'vue-toastification'
 import { useAuthUserStore } from '@/stores/authUser'
 import { nextDocNumber, insertWithDocRetry } from '@/utils/helpers'
-import type { APAgingRow, DateRange, SupplierAPRow } from './types'
-import { allocateSupplierPayments, applyDateRange, apBucketFor, supplierDocRefs } from './helpers'
+import type { APAgingRow, APUnappliedPayment, DateRange, SupplierAPRow } from './types'
+import { allocateSupplierPayments, applyDateRange, apBucketFor, purchaseDocKeys, supplierDocRefs } from './helpers'
 import { mapSupplierPaymentRow } from './mappers'
 import { fetchAllRows } from '@/stores/shared/paging'
 import { supplierPayments, supplierAP, apAging, apUnapplied, loading, handleError, clearError } from './state'
@@ -229,71 +229,9 @@ export async function fetchAPAging() {
   loading.value = true
   clearError()
   try {
-    // Paged past PostgREST's 1,000-row cap; id last keeps the pages stable.
-    const [invoiceRows, paymentRows] = await Promise.all([
-      fetchAllRows<any>(() => supabase.from('transactions')
-        .select('id, transaction_type, reference_no, si_no, po_no, remarks, supplier_id, total_amount, created_at, paid_at, supplier:supplier_id(name)')
-        .or(payablePurchaseDocs)
-        .not('supplier_id', 'is', null)
-        .order('id')),
-      fetchAllRows<any>(() => supabase.from('transactions')
-        .select('id, reference_no, supplier_id, total_amount, remarks, paid_at, created_at, supplier:supplier_id(name)')
-        .eq('transaction_type', 'supplier_payment').neq('status', 'voided')
-        .not('supplier_id', 'is', null)
-        .order('id')),
-    ])
-
-    const invoices = invoiceRows
-      .map((r) => {
-        // An ordered PO's number is still its reference_no (po_no is only
-        // filled when it is received), and it has no receipt number yet.
-        const ordered = r.transaction_type === 'purchase_order'
-        return {
-          transaction_id: r.id as number,
-          stage: (ordered ? 'ordered' : 'received') as APAgingRow['stage'],
-          reference_no: (ordered ? null : r.si_no ?? r.reference_no ?? null) as string | null,
-          supplier_id: r.supplier_id as number,
-          supplier_name: (r.supplier?.name ?? null) as string | null,
-          po_no: (r.po_no ?? (ordered ? r.reference_no : null) ?? null) as string | null,
-          supplier_docs: supplierDocRefs(r.remarks),
-          invoice_date: (ordered ? r.created_at : r.paid_at ?? r.created_at ?? '') as string,
-          total_amount: Number(r.total_amount ?? 0),
-        }
-      })
-      // Received invoices first, so a payment that names no PO settles real
-      // bills before it is taken as an advance on an order.
-      .sort((a, b) => Number(a.stage === 'ordered') - Number(b.stage === 'ordered')
-        || a.invoice_date.localeCompare(b.invoice_date) || a.transaction_id - b.transaction_id)
-
-    // Oldest payment first, so two payments on one PO fill it in date order.
-    const payments = paymentRows
-      .map((p) => ({
-        supplier_id: p.supplier_id as number,
-        supplier_name: (p.supplier?.name ?? null) as string | null,
-        payment_no: (p.reference_no ?? null) as string | null,
-        amount: Number(p.total_amount ?? 0),
-        remarks: (p.remarks ?? null) as string | null,
-        date: (p.paid_at ?? p.created_at ?? '') as string,
-        id: p.id as number,
-      }))
-      .sort((a, b) => a.date.localeCompare(b.date) || a.id - b.id)
-
-    const { paid, unapplied } = allocateSupplierPayments(invoices, payments)
-    const supplierNames = new Map(payments.map((p) => [p.supplier_id, p.supplier_name]))
-
-    const now = Date.now()
-    const rows: APAgingRow[] = []
-    invoices.forEach((invoice, i) => {
-      const balance = Math.round((invoice.total_amount - paid[i]) * 100) / 100
-      // Settled invoices drop out — this is an aging of what is still owed.
-      if (balance <= 0.01) return
-      const days = invoice.invoice_date
-        ? Math.max(0, Math.floor((now - new Date(invoice.invoice_date).getTime()) / 86400000))
-        : 0
-      rows.push({ ...invoice, paid: paid[i], balance, days_outstanding: days, bucket: apBucketFor(days) })
-    })
+    const { rows, unapplied } = await computeAPAging()
     apAging.value = rows
-    apUnapplied.value = unapplied.map((u) => ({ ...u, supplier_name: supplierNames.get(u.supplier_id) ?? null }))
+    apUnapplied.value = unapplied
     return rows
   } catch (err) {
     handleError(err, 'Failed to compute supplier aging')
@@ -302,6 +240,114 @@ export async function fetchAPAging() {
     return []
   } finally {
     loading.value = false
+  }
+}
+
+/**
+ * The aging itself, for every supplier or one. Throws on a failed read.
+ * Shared by the Supplier Payments page and the voucher's rounding check, so
+ * "what is still open on a PO" is one calculation.
+ */
+async function computeAPAging(supplierId?: number): Promise<{ rows: APAgingRow[]; unapplied: APUnappliedPayment[] }> {
+  // Paged past PostgREST's 1,000-row cap; id last keeps the pages stable.
+  const [invoiceRows, paymentRows] = await Promise.all([
+    fetchAllRows<any>(() => {
+      let q = supabase.from('transactions')
+        .select('id, transaction_type, reference_no, si_no, po_no, remarks, supplier_id, total_amount, created_at, paid_at, supplier:supplier_id(name)')
+        .or(payablePurchaseDocs)
+        .not('supplier_id', 'is', null)
+      if (supplierId != null) q = q.eq('supplier_id', supplierId)
+      return q.order('id')
+    }),
+    fetchAllRows<any>(() => {
+      let q = supabase.from('transactions')
+        .select('id, reference_no, supplier_id, total_amount, remarks, paid_at, created_at, supplier:supplier_id(name)')
+        .eq('transaction_type', 'supplier_payment').neq('status', 'voided')
+        .not('supplier_id', 'is', null)
+      if (supplierId != null) q = q.eq('supplier_id', supplierId)
+      return q.order('id')
+    }),
+  ])
+
+  const invoices = invoiceRows
+    .map((r) => {
+      // An ordered PO's number is still its reference_no (po_no is only
+      // filled when it is received), and it has no receipt number yet.
+      const ordered = r.transaction_type === 'purchase_order'
+      return {
+        transaction_id: r.id as number,
+        stage: (ordered ? 'ordered' : 'received') as APAgingRow['stage'],
+        reference_no: (ordered ? null : r.si_no ?? r.reference_no ?? null) as string | null,
+        supplier_id: r.supplier_id as number,
+        supplier_name: (r.supplier?.name ?? null) as string | null,
+        po_no: (r.po_no ?? (ordered ? r.reference_no : null) ?? null) as string | null,
+        supplier_docs: supplierDocRefs(r.remarks),
+        invoice_date: (ordered ? r.created_at : r.paid_at ?? r.created_at ?? '') as string,
+        total_amount: Number(r.total_amount ?? 0),
+      }
+    })
+    // Received invoices first, so a payment that names no PO settles real
+    // bills before it is taken as an advance on an order.
+    .sort((a, b) => Number(a.stage === 'ordered') - Number(b.stage === 'ordered')
+      || a.invoice_date.localeCompare(b.invoice_date) || a.transaction_id - b.transaction_id)
+
+  // Oldest payment first, so two payments on one PO fill it in date order.
+  const payments = paymentRows
+    .map((p) => ({
+      supplier_id: p.supplier_id as number,
+      supplier_name: (p.supplier?.name ?? null) as string | null,
+      payment_no: (p.reference_no ?? null) as string | null,
+      amount: Number(p.total_amount ?? 0),
+      remarks: (p.remarks ?? null) as string | null,
+      date: (p.paid_at ?? p.created_at ?? '') as string,
+      id: p.id as number,
+    }))
+    .sort((a, b) => a.date.localeCompare(b.date) || a.id - b.id)
+
+  const { paid, unapplied } = allocateSupplierPayments(invoices, payments)
+  const supplierNames = new Map(payments.map((p) => [p.supplier_id, p.supplier_name]))
+
+  const now = Date.now()
+  const rows: APAgingRow[] = []
+  invoices.forEach((invoice, i) => {
+    const balance = Math.round((invoice.total_amount - paid[i]) * 100) / 100
+    // Settled invoices drop out — this is an aging of what is still owed.
+    if (balance <= 0.01) return
+    const days = invoice.invoice_date
+      ? Math.max(0, Math.floor((now - new Date(invoice.invoice_date).getTime()) / 86400000))
+      : 0
+    rows.push({ ...invoice, paid: paid[i], balance, days_outstanding: days, bucket: apBucketFor(days) })
+  })
+  return {
+    rows,
+    unapplied: unapplied.map((u) => ({ ...u, supplier_name: supplierNames.get(u.supplier_id) ?? null })),
+  }
+}
+
+/**
+ * What the bills a voucher names are still owed: the open balance of this
+ * supplier's received invoices and orders whose PO / SI number appears in
+ * `text` (a supplier voucher's remarks carry them). `refs` lists the open
+ * bills found; empty when the text names none that are open. Null when a read
+ * fails, so the caller refuses rather than guessing.
+ */
+export async function fetchNamedBillsBalance(
+  supplierId: number,
+  text: string | null | undefined,
+): Promise<{ refs: string[]; balance: number } | null> {
+  const wanted = new Set(purchaseDocKeys(text))
+  if (!wanted.size) return { refs: [], balance: 0 }
+  try {
+    const { rows } = await computeAPAging(supplierId)
+    const named = rows.filter((row) =>
+      [...purchaseDocKeys(row.po_no), ...purchaseDocKeys(row.reference_no)].some((key) => wanted.has(key)))
+    return {
+      refs: named.map((row) => row.po_no ?? row.reference_no ?? `#${row.transaction_id}`),
+      balance: Math.round(named.reduce((sum, row) => sum + row.balance, 0) * 100) / 100,
+    }
+  } catch (err) {
+    console.warn('fetchNamedBillsBalance: read failed:', err)
+    return null
   }
 }
 

@@ -8,7 +8,7 @@ import { apAgeBuckets } from '@/stores/financeData'
 import ChangeRequestDialog from '@/components/changeRequests/dialogs/ChangeRequestDialog.vue'
 import { useChangeRequestFiling } from '@/composables/useChangeRequestFiling'
 import { useFinanceChangeRequestStore } from '../stores/financeChangeRequest'
-import { expensePaymentMethods, type APUnappliedPayment, type SupplierPaymentType } from '@/stores/financeData'
+import { expensePaymentMethods, supplierRoundingMethod, type APUnappliedPayment, type SupplierPaymentType } from '@/stores/financeData'
 import { formatCurrency, formatDatePR_ISO } from '@/utils/helpers'
 import { financePageSizes } from '../composables/financeTable'
 
@@ -42,6 +42,19 @@ const { showDialog, config, isPending, isEdited, editTooltip, loadPending, open,
 const openingChange = ref<number | null>(null)
 async function openChange(p: SupplierPaymentType) {
   if (openingChange.value != null) return
+  // A rounding settlement moved no cash and has no voucher: it can only be
+  // undone (which reopens the difference on its bills), not edited.
+  if (p.payment_method === supplierRoundingMethod) {
+    open({
+      id: p.id,
+      ref: p.reference_no,
+      fields: [],
+      voidSummary: `Void ${p.reference_no ?? `adjustment #${p.id}`} — reverses its ledger entry against Inventory (1040) and reopens the ${formatCurrency(Math.abs(p.amount ?? 0))} rounding difference on ${p.supplier_name ?? 'the supplier'}'s bills.`,
+      allowEdit: false,
+      allowVoid: true,
+    })
+    return
+  }
   openingChange.value = p.id
   const voucher = await voucherChequeOf(p.id)
   openingChange.value = null
@@ -481,7 +494,19 @@ onMounted(async () => { await init(); await loadPending() })
           </template>
 
           <template #item.payment_method="{ item }">
-            {{ item.payment_method ?? '—' }}
+            <v-chip
+              v-if="item.payment_method === supplierRoundingMethod"
+              size="x-small"
+              variant="tonal"
+              color="blue-grey"
+              label
+              :title="(item.amount ?? 0) > 0
+                ? 'The supplier billed less than the system — settled against Inventory, no cash'
+                : 'The supplier billed more than the system — settled against Inventory, no cash'"
+            >
+              Rounding
+            </v-chip>
+            <template v-else>{{ item.payment_method ?? '—' }}</template>
           </template>
 
           <template #item.cr_actions="{ item }">
