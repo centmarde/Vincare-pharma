@@ -23,6 +23,7 @@ import { matchesSearch, parseSearch, searchText } from '@/utils/search'
 export const apHeaders = [
   { title: 'SUPPLIER',        key: 'supplier_name',  sortable: true,  align: 'center' as const },
   { title: 'TOTAL RECEIVED',  key: 'total_received', sortable: false, align: 'center' as const },
+  { title: 'ON ORDER',        key: 'total_ordered',  sortable: false, align: 'center' as const },
   { title: 'TOTAL PAID',      key: 'total_paid',     sortable: false, align: 'center' as const },
   { title: 'OUTSTANDING',     key: 'outstanding',    sortable: true,  align: 'center' as const },
   { title: 'DRIFT',           key: 'has_drift',      sortable: false, align: 'center' as const },
@@ -167,7 +168,7 @@ export function useSupplierPayments() {
 
   // Balances, not documents — no date to filter by, so the search only.
   const filteredAP = computed(() => supplierAP.value.filter((row) =>
-    matches([row.supplier_name], [row.outstanding, row.total_received, row.total_paid])))
+    matches([row.supplier_name], [row.outstanding, row.total_received, row.total_ordered, row.total_paid])))
 
   const filteredPayments = computed(() => supplierPayments.value.filter((p) =>
     inRange(p.paid_at ?? p.created_at)
@@ -183,20 +184,29 @@ export function useSupplierPayments() {
     return { count: filteredPayments.value.length, total: live.reduce((sum, p) => sum + (p.amount ?? 0), 0) }
   })
 
+  // Bills for goods received. Orders not yet delivered are not owed yet, so
+  // they stay out of the age buckets and "Total owed" and get their own total.
+  const receivedRows = computed(() => apAging.value.filter((row) => row.stage === 'received'))
+
   /** Totals per age bucket, for the summary strip above the table. */
   const bucketTotals = computed(() => {
     const totals = Object.fromEntries(apAgeBuckets.map((b) => [b, 0])) as Record<APAgeBucket, number>
-    for (const row of apAging.value) totals[row.bucket] += row.balance
+    for (const row of receivedRows.value) totals[row.bucket] += row.balance
     return totals
   })
 
   const totalOutstanding = computed(() =>
-    apAging.value.reduce((sum, row) => sum + row.balance, 0),
+    receivedRows.value.reduce((sum, row) => sum + row.balance, 0),
+  )
+
+  /** Unpaid balance of purchase orders not yet delivered (payable in advance). */
+  const onOrderTotal = computed(() =>
+    apAging.value.reduce((sum, row) => sum + (row.stage === 'ordered' ? row.balance : 0), 0),
   )
 
   /** Oldest unpaid bill on the books — the number worth acting on. */
   const oldestDays = computed(() =>
-    apAging.value.reduce((max, row) => Math.max(max, row.days_outstanding), 0),
+    receivedRows.value.reduce((max, row) => Math.max(max, row.days_outstanding), 0),
   )
 
   /** Raising a payment happens on the voucher, so send them there. */
@@ -254,7 +264,10 @@ export function useSupplierPayments() {
         // Each invoice's paper trail: our receipt and PO numbers, and the
         // supplier's own DO / DR / SI numbers, for the voucher to quote.
         invoices: JSON.stringify(ordered.map((row) => ({
-          si: row.reference_no ?? `#${row.transaction_id}`,
+          // Not delivered yet, so no receipt number: the PO, marked as an advance.
+          si: row.stage === 'ordered'
+            ? `${row.po_no ?? `#${row.transaction_id}`} (ADVANCE)`
+            : row.reference_no ?? `#${row.transaction_id}`,
           po: row.po_no,
           docs: row.supplier_docs,
         }))),
@@ -298,7 +311,7 @@ export function useSupplierPayments() {
 
   return {
     supplierAP, apAging, apUnapplied, supplierPayments, suppliers, loading,
-    bucketTotals, totalOutstanding, oldestDays,
+    bucketTotals, totalOutstanding, onOrderTotal, oldestDays,
     selectedInvoiceIds, selectedInvoices, selectedTotal, selectionProblem,
     search, dateFrom, dateTo, dateRangeError, isFiltering, clearDates,
     filteredAging, filteredAP, filteredPayments, agingMatched, paymentsMatched,

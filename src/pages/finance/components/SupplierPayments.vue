@@ -14,7 +14,7 @@ import { financePageSizes } from '../composables/financeTable'
 
 const {
   loading, apUnapplied,
-  bucketTotals, totalOutstanding, oldestDays,
+  bucketTotals, totalOutstanding, onOrderTotal, oldestDays,
   selectedInvoiceIds, selectedInvoices, selectedTotal, selectionProblem,
   search, dateFrom, dateTo, dateRangeError, isFiltering, clearDates,
   filteredAging, filteredAP, filteredPayments, agingMatched, paymentsMatched,
@@ -28,7 +28,7 @@ const unappliedTotal = computed(() => apUnapplied.value.reduce((sum, u) => sum +
 function unappliedReason(u: APUnappliedPayment) {
   if (u.reason === 'over') return "more than that invoice's balance (paid twice?)"
   if (u.reason === 'surplus') return "names no PO and is more than all of this supplier's open invoices"
-  return 'no received invoice of this supplier has that number'
+  return 'no invoice or open purchase order of this supplier has that number'
 }
 
 const toast = useToast()
@@ -139,7 +139,8 @@ onMounted(async () => { await init(); await loadPending() })
             This page monitors what is owed. Payments are recorded as disbursement
             vouchers — press <strong>Pay</strong> on an invoice (or tick several from
             one supplier) and the voucher opens already filled in. Recording it
-            settles the balance here.
+            settles the balance here. Purchase orders not yet delivered are listed
+            too, marked <strong>On order</strong>, so they can be paid in advance.
           </p>
 
           <!-- Bucket strip -->
@@ -156,6 +157,11 @@ onMounted(async () => { await init(); await loadPending() })
             <v-sheet rounded="lg" border class="pa-3 flex-grow-1" style="min-width: 130px">
               <div class="text-caption text-medium-emphasis">Total owed</div>
               <div class="text-subtitle-1 font-weight-bold">{{ formatCurrency(totalOutstanding) }}</div>
+            </v-sheet>
+            <!-- Not delivered, so not owed yet: kept apart from the bills above. -->
+            <v-sheet rounded="lg" border class="pa-3 flex-grow-1" style="min-width: 130px">
+              <div class="text-caption text-medium-emphasis">On order, not delivered</div>
+              <div class="text-subtitle-1 font-weight-bold text-blue-grey">{{ formatCurrency(onOrderTotal) }}</div>
             </v-sheet>
           </div>
 
@@ -210,6 +216,12 @@ onMounted(async () => { await init(); await loadPending() })
             density="compact"
             items-per-page="10"
           >
+            <template #item.reference_no="{ item }">
+              <v-chip v-if="item.stage === 'ordered'" size="x-small" variant="tonal" color="blue-grey" label>
+                On order
+              </v-chip>
+              <span v-else class="text-no-wrap">{{ item.reference_no || '—' }}</span>
+            </template>
             <template #item.po_no="{ item }">
               <span class="text-no-wrap">{{ item.po_no || '—' }}</span>
             </template>
@@ -224,7 +236,17 @@ onMounted(async () => { await init(); await loadPending() })
               <span class="font-weight-bold">{{ formatCurrency(item.balance) }}</span>
             </template>
             <template #item.days_outstanding="{ item }">
-              <v-chip :color="bucketColor[item.bucket]" size="small" label>
+              <!-- Days since the order was raised; not overdue, it isn't delivered. -->
+              <v-chip
+                v-if="item.stage === 'ordered'"
+                color="blue-grey"
+                size="small"
+                label
+                title="Not delivered yet — can be paid in advance"
+              >
+                {{ item.days_outstanding }}d · on order
+              </v-chip>
+              <v-chip v-else :color="bucketColor[item.bucket]" size="small" label>
                 {{ item.days_outstanding }}d · {{ item.bucket }}
               </v-chip>
             </template>
@@ -245,7 +267,9 @@ onMounted(async () => { await init(); await loadPending() })
                 variant="tonal"
                 color="primary"
                 class="text-none"
-                title="Open a voucher already filled in for this invoice"
+                :title="item.stage === 'ordered'
+                  ? 'Open a voucher already filled in to pay this order in advance'
+                  : 'Open a voucher already filled in for this invoice'"
                 @click="payInvoices([item])"
               >
                 Pay
@@ -253,7 +277,7 @@ onMounted(async () => { await init(); await loadPending() })
             </template>
             <template #no-data>
               <div class="text-center text-caption text-medium-emphasis py-6">
-                Nothing outstanding — every received invoice is fully paid.
+                Nothing outstanding — every received invoice and open order is fully paid.
               </div>
             </template>
           </v-data-table>
@@ -264,7 +288,9 @@ onMounted(async () => { await init(); await loadPending() })
           <p class="text-caption text-medium-emphasis mt-3 mb-0">
             A payment counts toward the invoice whose PO or SI number it names (vouchers raised
             with <strong>Pay</strong> name their PO). A payment that names no PO or SI is applied
-            to that supplier's oldest unpaid invoice first.
+            to that supplier's oldest unpaid invoice first, and to orders not yet delivered only
+            after every received invoice is paid. A PO paid in advance keeps its payment when it
+            is received.
           </p>
 
           <!-- Payments that name a PO but could not be placed on it are listed,
@@ -310,6 +336,12 @@ onMounted(async () => { await init(); await loadPending() })
 
           <template #item.total_received="{ item }">
             {{ formatCurrency(item.total_received) }}
+          </template>
+
+          <template #item.total_ordered="{ item }">
+            <span :class="item.total_ordered ? '' : 'text-medium-emphasis'">
+              {{ item.total_ordered ? formatCurrency(item.total_ordered) : '—' }}
+            </span>
           </template>
 
           <template #item.total_paid="{ item }">

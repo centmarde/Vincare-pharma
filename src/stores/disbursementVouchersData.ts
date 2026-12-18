@@ -7,6 +7,7 @@ import { useAuthUserStore } from '@/stores/authUser'
 import { generateNextNumber, insertWithDocRetry, getErrorMessage, formatCurrency } from '@/utils/helpers'
 import type { ExpenseCategory, ExpenseDepartment } from '@/stores/financeData'
 import { fetchAllRows, fetchAllRowsForIds } from '@/stores/shared/paging'
+import { fetchSupplierPayable } from '@/stores/finance/payables'
 
 // Disbursement Vouchers: draft ──print──> printed ──record──> recorded (or cancelled).
 // A voucher never moves money or posts to the GL — only its particulars do, at the
@@ -582,7 +583,7 @@ export const useDisbursementVouchersStore = defineStore('disbursementVouchers', 
       if (outstanding !== null && current.total_amount > outstanding + 0.005) {
         toast.warning(
           `This voucher pays ${formatCurrency(current.total_amount)} but `
-          + `${current.supplier_name ?? 'the supplier'} is only owed ${formatCurrency(outstanding)}. `
+          + `${current.supplier_name ?? 'the supplier'} can only be paid ${formatCurrency(outstanding)} (received and on-order purchases, less payments). `
           + 'It will be refused at recording unless the balance changes.',
         )
       }
@@ -632,27 +633,13 @@ export const useDisbursementVouchersStore = defineStore('disbursementVouchers', 
   }
 
   /**
-   * What a supplier is still owed: goods received less payments made.
-   *
-   * Deliberately the same arithmetic as financeData's fetchSupplierAP rather
-   * than reading suppliers.balance — that cached column is decremented by
-   * payments but never incremented when new debt is received, so it drifts
-   * below the truth and would let this guard pass a payment it should block.
-   *
-   * Returns null on a query failure so the caller can refuse rather than treat
-   * "couldn't check" as "nothing owed".
+   * What a supplier can still be paid: goods received plus purchase orders on
+   * order (suppliers are mostly paid before delivery), less payments made.
+   * The same figure as the Supplier Payments page (fetchSupplierPayable).
+   * Null on a read failure, so the caller refuses.
    */
-  async function fetchSupplierOutstanding(supplierId: number): Promise<number | null> {
-    const [receivedRes, paidRes] = await Promise.all([
-      supabase.from('transactions').select('total_amount')
-        .eq('transaction_type', 'stock_in').eq('supplier_id', supplierId).neq('status', 'voided'),
-      supabase.from('transactions').select('total_amount')
-        .eq('transaction_type', 'supplier_payment').eq('supplier_id', supplierId).neq('status', 'voided'),
-    ])
-    if (receivedRes.error || paidRes.error) return null
-    const sum = (rows: { total_amount: number | null }[] | null) =>
-      (rows ?? []).reduce((total, r) => total + (r.total_amount ?? 0), 0)
-    return sum(receivedRes.data) - sum(paidRes.data)
+  function fetchSupplierOutstanding(supplierId: number): Promise<number | null> {
+    return fetchSupplierPayable(supplierId)
   }
 
   // THE GATE the accountant asked for: expenses cannot be recorded until the
@@ -712,7 +699,7 @@ export const useDisbursementVouchersStore = defineStore('disbursementVouchers', 
       if (voucher.total_amount > outstanding + 0.005) {
         toast.error(
           `This voucher pays ${formatCurrency(voucher.total_amount)} but `
-          + `${voucher.supplier_name ?? 'the supplier'} is only owed ${formatCurrency(outstanding)}. `
+          + `${voucher.supplier_name ?? 'the supplier'} can only be paid ${formatCurrency(outstanding)} (received and on-order purchases, less payments). `
           + 'Cancel it and issue a new voucher for the correct amount.',
         )
         loading.value = false

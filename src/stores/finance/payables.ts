@@ -14,6 +14,47 @@ import { supplierPayments, supplierAP, apAging, apUnapplied, loading, handleErro
 
 const toast = useToast()
 
+/**
+ * The purchase documents a supplier can be paid against: goods received
+ * (stock_in, not voided) and purchase orders issued but not yet delivered
+ * (purchase_order, status 'ordered'). Suppliers are mostly paid before the
+ * goods arrive, so an ordered PO is payable in advance. Receiving it turns the
+ * SAME row into the stock_in (po_no keeps the PO number), so a payment that
+ * named the PO stays on it after delivery.
+ *
+ * A PostgREST `.or()` filter; combine with `.eq('supplier_id', …)` etc.
+ */
+const payablePurchaseDocs =
+  'and(transaction_type.eq.stock_in,status.neq.voided),and(transaction_type.eq.purchase_order,status.eq.ordered)'
+
+/**
+ * What a supplier can still be paid: goods received plus purchase orders on
+ * order, less payments made. The one figure every payment cap uses (voucher
+ * recording, the correction reissue) — keep them on this.
+ *
+ * Not suppliers.balance: that cached column is decremented by payments but
+ * never incremented when new debt is received, so it drifts below the truth.
+ *
+ * Null when a read fails, so a caller refuses rather than treating "couldn't
+ * check" as "nothing owed".
+ */
+export async function fetchSupplierPayable(supplierId: number): Promise<number | null> {
+  try {
+    const [docRows, paidRows] = await Promise.all([
+      fetchAllRows<any>(() => supabase.from('transactions').select('id, total_amount')
+        .eq('supplier_id', supplierId).or(payablePurchaseDocs).order('id')),
+      fetchAllRows<any>(() => supabase.from('transactions').select('id, total_amount')
+        .eq('transaction_type', 'supplier_payment').eq('supplier_id', supplierId).neq('status', 'voided').order('id')),
+    ])
+    const sum = (rows: { total_amount: number | null }[]) =>
+      rows.reduce((total, r) => total + Number(r.total_amount ?? 0), 0)
+    return Math.round((sum(docRows) - sum(paidRows)) * 100) / 100
+  } catch (err) {
+    console.warn('fetchSupplierPayable: read failed:', err)
+    return null
+  }
+}
+
 // Resolved lazily rather than at import time: a store factory called while
 // this module is first evaluated can run before Pinia is installed.
 let authStore: ReturnType<typeof useAuthUserStore> | null = null
@@ -91,13 +132,12 @@ export async function reissueSupplierPayment(payload: {
     toast.error(`Supplier ${payload.supplierId} not found.`); loading.value = false; return { success: false }
   }
 
-  const [receivedRes, paidRes] = await Promise.all([
-    supabase.from('transactions').select('total_amount').eq('transaction_type', 'stock_in').eq('supplier_id', payload.supplierId).neq('status', 'voided'),
-    supabase.from('transactions').select('total_amount').eq('transaction_type', 'supplier_payment').eq('supplier_id', payload.supplierId).neq('status', 'voided'),
-  ])
-  const received = (receivedRes.data ?? []).reduce((sum, r) => sum + (r.total_amount ?? 0), 0)
-  const paid = (paidRes.data ?? []).reduce((sum, r) => sum + (r.total_amount ?? 0), 0)
-  const outstanding = received - paid
+  // Received + on order − paid: a payment made ahead of delivery is valid.
+  const outstanding = await fetchSupplierPayable(payload.supplierId)
+  if (outstanding === null) {
+    toast.error('Could not verify the supplier balance. Nothing was recorded.')
+    loading.value = false; return { success: false }
+  }
   if (payload.amount > outstanding + 0.005) {
     toast.error(`Payment (${payload.amount}) exceeds outstanding balance (${outstanding}).`)
     loading.value = false; return { success: false }
@@ -179,6 +219,11 @@ export async function reissueSupplierPayment(payload: {
  * different PO: whatever its invoice could not take is listed in apUnapplied
  * (paid twice, or no such invoice received) for the accountant to look at.
  * The page states this; keep that disclosure if this changes.
+ *
+ * Purchase orders still on order are listed too (stage 'ordered'), after the
+ * received invoices, so they can be paid ahead of delivery. A payment naming
+ * the PO lands on it; an unreferenced payment reaches one only once every
+ * received invoice of that supplier is paid.
  */
 export async function fetchAPAging() {
   loading.value = true
@@ -187,8 +232,8 @@ export async function fetchAPAging() {
     // Paged past PostgREST's 1,000-row cap; id last keeps the pages stable.
     const [invoiceRows, paymentRows] = await Promise.all([
       fetchAllRows<any>(() => supabase.from('transactions')
-        .select('id, reference_no, si_no, po_no, remarks, supplier_id, total_amount, created_at, paid_at, supplier:supplier_id(name)')
-        .eq('transaction_type', 'stock_in').neq('status', 'voided')
+        .select('id, transaction_type, reference_no, si_no, po_no, remarks, supplier_id, total_amount, created_at, paid_at, supplier:supplier_id(name)')
+        .or(payablePurchaseDocs)
         .not('supplier_id', 'is', null)
         .order('id')),
       fetchAllRows<any>(() => supabase.from('transactions')
@@ -199,17 +244,26 @@ export async function fetchAPAging() {
     ])
 
     const invoices = invoiceRows
-      .map((r) => ({
-        transaction_id: r.id as number,
-        reference_no: (r.si_no ?? r.reference_no ?? null) as string | null,
-        supplier_id: r.supplier_id as number,
-        supplier_name: (r.supplier?.name ?? null) as string | null,
-        po_no: (r.po_no ?? null) as string | null,
-        supplier_docs: supplierDocRefs(r.remarks),
-        invoice_date: (r.paid_at ?? r.created_at ?? '') as string,
-        total_amount: Number(r.total_amount ?? 0),
-      }))
-      .sort((a, b) => a.invoice_date.localeCompare(b.invoice_date) || a.transaction_id - b.transaction_id)
+      .map((r) => {
+        // An ordered PO's number is still its reference_no (po_no is only
+        // filled when it is received), and it has no receipt number yet.
+        const ordered = r.transaction_type === 'purchase_order'
+        return {
+          transaction_id: r.id as number,
+          stage: (ordered ? 'ordered' : 'received') as APAgingRow['stage'],
+          reference_no: (ordered ? null : r.si_no ?? r.reference_no ?? null) as string | null,
+          supplier_id: r.supplier_id as number,
+          supplier_name: (r.supplier?.name ?? null) as string | null,
+          po_no: (r.po_no ?? (ordered ? r.reference_no : null) ?? null) as string | null,
+          supplier_docs: supplierDocRefs(r.remarks),
+          invoice_date: (ordered ? r.created_at : r.paid_at ?? r.created_at ?? '') as string,
+          total_amount: Number(r.total_amount ?? 0),
+        }
+      })
+      // Received invoices first, so a payment that names no PO settles real
+      // bills before it is taken as an advance on an order.
+      .sort((a, b) => Number(a.stage === 'ordered') - Number(b.stage === 'ordered')
+        || a.invoice_date.localeCompare(b.invoice_date) || a.transaction_id - b.transaction_id)
 
     // Oldest payment first, so two payments on one PO fill it in date order.
     const payments = paymentRows
@@ -258,9 +312,9 @@ export async function fetchSupplierAP() {
     // Paged (fetchAllRows throws on a failed page): supplier payments run at
     // ~50 a week, and past the 1,000 rows one read returns the missing ones
     // would silently show as still owed.
-    const [receivedRows, paidRows, suppliersRows] = await Promise.all([
-      fetchAllRows<any>(() => supabase.from('transactions').select('id, supplier_id, total_amount')
-        .eq('transaction_type', 'stock_in').neq('status', 'voided').order('id', { ascending: true })),
+    const [docRows, paidRows, suppliersRows] = await Promise.all([
+      fetchAllRows<any>(() => supabase.from('transactions').select('id, transaction_type, supplier_id, total_amount')
+        .or(payablePurchaseDocs).order('id', { ascending: true })),
       fetchAllRows<any>(() => supabase.from('transactions').select('id, supplier_id, total_amount')
         .eq('transaction_type', 'supplier_payment').neq('status', 'voided').order('id', { ascending: true })),
       fetchAllRows<any>(() => supabase.from('suppliers').select('id, name, balance').order('id', { ascending: true })),
@@ -268,9 +322,11 @@ export async function fetchSupplierAP() {
     const suppliersRes = { data: suppliersRows }
 
     const received = new Map<number, number>()
-    for (const row of receivedRows) {
+    const ordered = new Map<number, number>()
+    for (const row of docRows) {
       if (row.supplier_id == null) continue
-      received.set(row.supplier_id, (received.get(row.supplier_id) ?? 0) + (row.total_amount ?? 0))
+      const bucket = row.transaction_type === 'purchase_order' ? ordered : received
+      bucket.set(row.supplier_id, (bucket.get(row.supplier_id) ?? 0) + (row.total_amount ?? 0))
     }
     const paid = new Map<number, number>()
     for (const row of paidRows) {
@@ -281,20 +337,23 @@ export async function fetchSupplierAP() {
     const rows: SupplierAPRow[] = ((suppliersRes.data || []) as any[])
       .map((s) => {
         const totalReceived = received.get(s.id) ?? 0
+        const totalOrdered = ordered.get(s.id) ?? 0
         const totalPaid = paid.get(s.id) ?? 0
-        const outstanding = totalReceived - totalPaid
         const cachedBalance = s.balance ?? null
         return {
           supplier_id: s.id,
           supplier_name: s.name,
           total_received: totalReceived,
+          total_ordered: totalOrdered,
           total_paid: totalPaid,
-          outstanding,
+          // Payable now includes what is on order (paid ahead of delivery).
+          outstanding: Math.round((totalReceived + totalOrdered - totalPaid) * 100) / 100,
           cached_balance: cachedBalance,
-          has_drift: cachedBalance != null && Math.abs(outstanding - cachedBalance) > 0.01,
+          // The cache only ever tracked received less paid; compare like with like.
+          has_drift: cachedBalance != null && Math.abs(totalReceived - totalPaid - cachedBalance) > 0.01,
         }
       })
-      .filter((r) => r.total_received > 0 || r.total_paid > 0 || (r.cached_balance ?? 0) !== 0)
+      .filter((r) => r.total_received > 0 || r.total_ordered > 0 || r.total_paid > 0 || (r.cached_balance ?? 0) !== 0)
 
     supplierAP.value = rows
     return rows
